@@ -1,0 +1,648 @@
+// LightsLite - lights-only replacement for ImVehFt (GTA SA 1.0 US, plugin-sdk).
+//
+// Uses IVF's own dummy names, _prm tag, default colours/sizes, turnlights_delay and key bindings
+// (read from ImVehFt\ImVehFt.ini). Remove ImVehFt.asi, IVF_LightFix and TrailerLights when using this.
+//
+// Values below come from the IVF captures:
+//   corona alpha = 80 * clamp(2 * cos(angle between the light's facing and the direction to the camera), 0, 1)
+//   no blink envelope: a light is either registered at that alpha or not registered at all
+//   radius = C/15 - 0.05 (C = 2nd-to-last _prm digit), default C = 6 for fog, 3 for the rest
+//   defaults: brake (200,0,0)  reverse (255,255,255)  fog (200,200,220)  indicator (240,180,0)
+//   brake = pedal > 0, reverse = gear 0, fog = J toggle, indicators = Z / C / Backspace / X
+//   far clip 150, reflection on, LOS off, pull 0.5, fade speed 50 (the same args IVF passes)
+//
+// Light materials: vehiclelights128 -> vehiclelightson128, or vehiclelights -> vehiclelights_on from the car's own TXD.
+// Not done yet: shadow textures, night/allday/day materials, hubs, spoiler, steer.
+
+#include <windows.h>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <cmath>
+#include <cstdarg>
+#include <unordered_map>
+#include <vector>
+
+#include "plugin.h"
+#include "CVehicle.h"
+#include "CVehicleModelInfo.h"   // ms_pLightsTexture
+#include "CModelInfo.h"
+#include "CCoronas.h"
+#include "CTimer.h"
+#include "CCamera.h"
+#include "CWorld.h"
+#include "NodeName.h"   // GetFrameNodeName
+
+using namespace plugin;
+
+#pragma comment(lib, "user32.lib")   // GetAsyncKeyState, GetForegroundWindow, GetWindowThreadProcessId
+
+// ------------------------------------------------------------------ config
+static const float kMaxAlpha = 80.0f;
+static const float kFarClip = 150.0f;
+// One line to change if the corona sprite looks wrong (the capture only has a texture pointer, not its index).
+static void RegCorona(uint32_t id, CVehicle* v, uint8_t r, uint8_t g, uint8_t b, uint8_t a, CVector& pos, float radius) {
+    CCoronas::RegisterCorona(id, v, r, g, b, a, pos, radius, kFarClip,
+        CORONATYPE_HEADLIGHT, FLARETYPE_NONE, true, false, 0, 0.0f, false, 0.5f, 0, 50.0f, false, false);
+}
+
+static int gTurnDelay = 500;
+static int gKeyFog = 74, gKeyTurnL = 90, gKeyTurnR = 67, gKeyHazard = 8, gKeyTurnOff = 88, gKeyHeadlight = 71;
+
+static void LoadIni() {
+    char path[MAX_PATH];
+    if (!GetModuleFileNameA(nullptr, path, MAX_PATH)) return;
+    char* slash = strrchr(path, '\\');
+    if (!slash) return;
+    strcpy(slash + 1, "ImVehFt\\ImVehFt.ini");
+    gTurnDelay = GetPrivateProfileIntA("MAIN", "turnlights_delay", gTurnDelay, path);
+    gKeyFog = GetPrivateProfileIntA("CONTROL", "key_fog", gKeyFog, path);
+    gKeyTurnL = GetPrivateProfileIntA("CONTROL", "key_turnl_l", gKeyTurnL, path);
+    gKeyTurnR = GetPrivateProfileIntA("CONTROL", "key_turnl_r", gKeyTurnR, path);
+    gKeyHazard = GetPrivateProfileIntA("CONTROL", "key_turnl_2", gKeyHazard, path);
+    gKeyTurnOff = GetPrivateProfileIntA("CONTROL", "key_turnl_0", gKeyTurnOff, path);
+    gKeyHeadlight = GetPrivateProfileIntA("CONTROL", "key_headlight", gKeyHeadlight, path);
+    if (gTurnDelay < 50) gTurnDelay = 50;
+}
+
+// ------------------------------------------------------------------ light definitions
+enum Kind { K_BRAKE, K_REVERSE, K_FOG, K_TURN, K_HEAD, K_HLAMP, K_TLAMP };
+enum Side { S_L = 1, S_R = 2 };
+
+struct LightDef {
+    RwFrame* frame;
+    Kind     kind;
+    uint8_t  side;          // S_L / S_R
+    uint8_t  r, g, b;
+    float    radius;
+    bool     omni;          // _prm type 2: point light, no angle fade
+    float    faceR, faceF;  // facing in vehicle space (right, forward weights)
+};
+
+static bool HexVal(char c, int& v) {
+    if (c >= '0' && c <= '9') { v = c - '0'; return true; }
+    if (c >= 'a' && c <= 'f') { v = c - 'a' + 10; return true; }
+    return false;
+}
+
+// Parses an IVF light dummy name (already lower case).
+static bool ParseLight(const char* nm, LightDef& L) {
+    struct Pre { const char* s; Kind k; };
+    static const Pre pre[] = {
+        { "breaklight_", K_BRAKE }, { "breakl_", K_BRAKE },
+        { "reversinglight_", K_REVERSE }, { "reversingl_", K_REVERSE }, { "revlight_", K_REVERSE }, { "revl_", K_REVERSE },
+        { "foglight_", K_FOG }, { "fogl_", K_FOG },
+        { "indicator_", K_TURN }, { "turnl_", K_TURN },
+    };
+    const char* p = nullptr;
+    Kind kind = K_BRAKE;
+    for (const Pre& e : pre) {
+        size_t n = strlen(e.s);
+        if (strncmp(nm, e.s, n) == 0) { p = nm + n; kind = e.k; break; }
+    }
+    if (!p) return false;
+
+    L.kind = kind; L.omni = false;
+    const char* rest = nullptr;
+    if (kind == K_TURN) {
+        char a = p[0], b = p[1];
+        if ((a != 'l' && a != 'r') || (b != 'f' && b != 'm' && b != 'r')) return false;
+        L.side = (a == 'l') ? S_L : S_R;
+        // facing from the captures: front = 60 deg outward, middle = 135 deg (back, outward), rear = straight back
+        if (b == 'f') { L.faceF = 0.5f;     L.faceR = (a == 'l') ? -0.8660254f : 0.8660254f; }
+        else if (b == 'm') { L.faceF = -0.70711f; L.faceR = (a == 'l') ? -0.70711f : 0.70711f; }
+        else { L.faceF = -1.0f;    L.faceR = 0.0f; }
+        rest = p + 2;
+    }
+    else {
+        char a = p[0];
+        if (a != 'l' && a != 'r') return false;
+        L.side = (a == 'l') ? S_L : S_R;
+        L.faceR = 0.0f;
+        L.faceF = (kind == K_FOG) ? 1.0f : -1.0f;
+        rest = p + 1;
+    }
+
+    // defaults
+    int C = 3;
+    switch (kind) {
+    case K_BRAKE:   L.r = 200; L.g = 0;   L.b = 0;   break;
+    case K_REVERSE: L.r = 255; L.g = 255; L.b = 255; break;
+    case K_FOG:     L.r = 200; L.g = 200; L.b = 220; C = 6; break;
+    case K_TURN:    L.r = 240; L.g = 180; L.b = 0;   break;
+    }
+
+    // _prm<RRGGBB><T><C><S>; anything between the side and "_prm" is the free suffix (2, a, b, ...)
+    const char* prm = strstr(rest, "_prm");
+    if (prm) {
+        const char* q = prm + 4;
+        int d[9]; bool ok = true;
+        for (int i = 0; i < 9; ++i) { if (!q[i] || !HexVal(q[i], d[i])) { ok = false; break; } }
+        if (ok) {
+            L.r = (uint8_t)(d[0] * 16 + d[1]);
+            L.g = (uint8_t)(d[2] * 16 + d[3]);
+            L.b = (uint8_t)(d[4] * 16 + d[5]);
+            if (d[6] == 2) L.omni = true;
+            C = d[7];
+        }
+    }
+    if (C <= 0) return false;
+    L.radius = (float)C / 15.0f - 0.05f;
+    if (L.radius < 0.01f) L.radius = 0.01f;
+    return true;
+}
+
+// ------------------------------------------------------------------ frame tree
+static bool NameLower(RwFrame* f, char* out, int n) {
+    __try {
+        const char* s = GetFrameNodeName(f);
+        if (!s) return false;
+        int i = 0;
+        for (; i < n - 1 && s[i]; ++i) { char c = s[i]; out[i] = (c >= 'A' && c <= 'Z') ? (char)(c + 32) : c; }
+        out[i] = 0;
+        return i > 0;
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+
+static bool IsEmptyFrame(RwFrame* f) {
+    if (f->child) return false;
+    uintptr_t listHead = (uintptr_t)&f->child - 8;      // objectList
+    return *(uintptr_t*)listHead == listHead;
+}
+
+// Light position in the vehicle's space: ancestors' modelling matrices up to (not including) the root.
+static bool VehicleSpacePos(RwFrame* frame, RwFrame* root, CVector* out) {
+    __try {
+        float x = frame->modelling.pos.x, y = frame->modelling.pos.y, z = frame->modelling.pos.z;
+        RwFrame* a = (RwFrame*)frame->object.parent;
+        for (int i = 0; i < 64 && a && a != root; ++i, a = (RwFrame*)a->object.parent) {
+            const RwMatrix& m = a->modelling;
+            float nx = m.right.x * x + m.up.x * y + m.at.x * z + m.pos.x;
+            float ny = m.right.y * x + m.up.y * y + m.at.y * z + m.pos.y;
+            float nz = m.right.z * x + m.up.z * y + m.at.z * z + m.pos.z;
+            x = nx; y = ny; z = nz;
+        }
+        if (a != root) return false;
+        out->x = x; out->y = y; out->z = z;
+        return true;
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+
+// A light's facing (right, forward weights in the dummy's own space) turned by the dummy's rotation and its parents'
+// rotations into the vehicle's space. With rotation (0,0,0) the facing is unchanged.
+static bool VehicleSpaceFacing(RwFrame* frame, RwFrame* root, float* fr, float* ff) {
+    __try {
+        const RwMatrix& fm = frame->modelling;
+        float x = fm.right.x * *fr + fm.up.x * *ff;
+        float y = fm.right.y * *fr + fm.up.y * *ff;
+        float z = fm.right.z * *fr + fm.up.z * *ff;
+        RwFrame* a = (RwFrame*)frame->object.parent;
+        for (int i = 0; i < 64 && a && a != root; ++i, a = (RwFrame*)a->object.parent) {
+            const RwMatrix& m = a->modelling;
+            float nx = m.right.x * x + m.up.x * y + m.at.x * z;
+            float ny = m.right.y * x + m.up.y * y + m.at.y * z;
+            float nz = m.right.z * x + m.up.z * y + m.at.z * z;
+            x = nx; y = ny; z = nz;
+        }
+        if (a != root) return false;
+        const float l = sqrtf(x * x + y * y);
+        if (l < 0.0001f) return false;       // pointing straight up/down: keep the default
+        *fr = x / l; *ff = y / l;
+        return true;
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+
+static const int kMaxLights = 48;
+static RwFrame* gRootFrame;
+static LightDef* gOut; static int gCount;
+
+// Only frames that are linked under the clump root are visited, so extras that VehFuncs has removed never show up.
+static void Walk(RwFrame* f, int depth) {
+    for (int guard = 0; f && gCount < kMaxLights && guard < 2048; f = (RwFrame*)f->next, ++guard) {
+        char nm[48];
+        LightDef L;
+        if (NameLower(f, nm, sizeof nm) && ParseLight(nm, L) && IsEmptyFrame(f)) {
+            L.frame = f;
+            // brake, reverse and fog follow the dummy's rotation; indicators keep the fixed angle from their name (front/middle/rear)
+            if (L.kind != K_TURN) VehicleSpaceFacing(f, gRootFrame, &L.faceR, &L.faceF);
+            gOut[gCount++] = L;
+        }
+        if (f->child && depth < 12) Walk((RwFrame*)f->child, depth + 1);
+    }
+}
+
+static int CollectLights(RwFrame* root, LightDef* out) {
+    gOut = out; gCount = 0; gRootFrame = root;
+    __try { Walk((RwFrame*)root->child, 0); }
+    __except (EXCEPTION_EXECUTE_HANDLER) {}
+    return gCount;
+}
+
+// ------------------------------------------------------------------ per-vehicle state (player's vehicle only)
+struct State {
+    bool     fog = false;
+    bool     highBeam = false;
+    int      turn = 0;            // 0 off, 1 left, 2 right, 3 hazards
+    uint32_t turnStart = 0;
+    int      model = -1;
+    uint32_t lastSeen = 0;
+    bool     active = false;      // the player has driven this car: its lights stay as they were after getting out
+    bool     brake = false, rev = false, head = false;   // last state while driven
+};
+static std::unordered_map<CVehicle*, State> gStates;
+
+static CVehicle* RootOf(CVehicle* v) {
+    for (int i = 0; i < 8 && v->m_pTractor; ++i) v = v->m_pTractor;
+    return v;
+}
+
+static State* FindState(CVehicle* root) {
+    auto it = gStates.find(root);
+    if (it == gStates.end()) return nullptr;
+    if (it->second.model != root->m_nModelIndex) { gStates.erase(it); return nullptr; }   // pointer reused by another model
+    return &it->second;
+}
+
+static State& GetState(CVehicle* root) {
+    State* s = FindState(root);
+    if (s) return *s;
+    State& n = gStates[root];
+    n = State();
+    n.model = root->m_nModelIndex;
+    return n;
+}
+
+// ------------------------------------------------------------------ input
+static bool GameFocused() {
+    DWORD pid = 0;
+    GetWindowThreadProcessId(GetForegroundWindow(), &pid);
+    return pid == GetCurrentProcessId();
+}
+
+static bool Pressed(int vk) {
+    static bool prev[256];
+    if (vk <= 0 || vk > 255) return false;
+    bool down = (GetAsyncKeyState(vk) & 0x8000) != 0;
+    bool edge = down && !prev[vk];
+    prev[vk] = down;
+    return edge;
+}
+
+static void ProcessInput() {
+    uint32_t now = CTimer::m_snTimeInMilliseconds;
+
+    // purge states that have not been rendered for a while
+    static uint32_t lastPurge = 0;
+    if (now - lastPurge > 3000) {
+        lastPurge = now;
+        for (auto it = gStates.begin(); it != gStates.end();)
+            it = (now - it->second.lastSeen > 10000) ? gStates.erase(it) : std::next(it);
+    }
+
+    bool fog = Pressed(gKeyFog), tl = Pressed(gKeyTurnL), tr = Pressed(gKeyTurnR),
+        hz = Pressed(gKeyHazard), t0 = Pressed(gKeyTurnOff), hl = Pressed(gKeyHeadlight);
+    if (!(fog || tl || tr || hz || t0 || hl) || !GameFocused()) return;
+
+    CVehicle* pv = FindPlayerVehicle(-1, false);
+    if (!pv || !pv->m_pDriver || !pv->m_pDriver->IsPlayer()) return;
+    CVehicle* root = RootOf(pv);
+    State& s = GetState(root);
+    s.lastSeen = now;
+
+    auto setTurn = [&](int t) { s.turn = (s.turn == t) ? 0 : t; if (s.turn) s.turnStart = now; };
+    if (fog) s.fog = !s.fog;
+    if (tl)  setTurn(1);
+    if (tr)  setTurn(2);
+    if (hz)  setTurn(3);
+    if (t0)  s.turn = 0;
+    if (hl)  s.highBeam = !s.highBeam;                       // high beam (only drawn while the headlights are on)
+}
+
+// ------------------------------------------------------------------ light materials (texture swap)
+// Same approach as the working plane-lights code: the lamp materials are collected once per model from the model's
+// template clump (the instances share them), and their texture is set to the lit one while the light is on and back
+// to the original while it is off. A material is a light material when its texture name starts with "vehiclelights"
+// and its colour is in the table below.
+//   lit texture: the car's own "<name>_on" in the same TXD (vehiclelights -> vehiclelights_on),
+//                else the global lit texture CVehicleModelInfo::ms_pLightsTexture (vehiclelights128 -> vehiclelightson128)
+struct MatDef { uint8_t r, g, b; Kind kind; uint8_t side; };
+static const MatDef kMats[] = {
+    {   0, 255, 199, K_FOG,     S_R }, { 255, 174,   0, K_FOG,     S_L },
+    { 255,  58,   0, K_TURN,    S_R }, { 183, 255,   0, K_TURN,    S_L },   // indicator front
+    { 255,  57,   0, K_TURN,    S_R }, { 182, 255,   0, K_TURN,    S_L },   // indicator middle
+    { 255,  56,   0, K_TURN,    S_R }, { 181, 255,   0, K_TURN,    S_L },   // indicator rear
+    { 255,  59,   0, K_BRAKE,   S_R }, { 184, 255,   0, K_BRAKE,   S_L },
+    {   0, 255, 198, K_REVERSE, S_R }, { 255, 173,   0, K_REVERSE, S_L },
+    // the regular SA headlight / taillight materials (IVF log: lit with lightsOn=1, same texture and surface changes)
+    {   0, 255, 200, K_HLAMP,   S_R }, { 255, 175,   0, K_HLAMP,   S_L },
+    { 255,  60,   0, K_TLAMP,   S_R }, { 185, 255,   0, K_TLAMP,   S_L },
+};
+
+struct LState { bool brake, rev, fog; int turn; bool blinkOn; bool head; };
+static LState gLS;
+
+static bool MatOn(const MatDef& d) {
+    switch (d.kind) {
+    case K_BRAKE:   return gLS.brake;
+    case K_REVERSE: return gLS.rev;
+    case K_FOG:     return gLS.fog;
+    case K_HLAMP:
+    case K_TLAMP:   return gLS.head;
+    case K_TURN:    return gLS.blinkOn && (gLS.turn == 3 || (gLS.turn == 1 && d.side == S_L) || (gLS.turn == 2 && d.side == S_R));
+    default:        break;
+    }
+    return false;
+}
+
+// diagnostic log (LightsLite.log in the game folder), max 200 lines
+static int gLogLines = 0;
+static void Log(const char* fmt, ...) {
+    if (gLogLines >= 200) return;
+    FILE* f = fopen("LightsLite.log", "a");
+    if (!f) return;
+    ++gLogLines;
+    va_list ap; va_start(ap, fmt); vfprintf(f, fmt, ap); va_end(ap);
+    fputc('\n', f); fclose(f);
+}
+
+struct LampMat {
+    RpMaterial* mat;
+    RwTexture* original;
+    RwTexture* lit;
+    const MatDef* def;
+    float       origAmb, origDiff;     // surface properties while unlit (IVF log: amb 0.4, diff 1.0)
+};
+struct ModelCache {
+    RpClump* templ = nullptr;
+    std::vector<LampMat> mats;
+};
+static std::unordered_map<int, ModelCache> gCache;
+static int gCollectModel = 0;
+
+static RpMaterial* CollectMaterial(RpMaterial* m, void* data) {
+    if (!m) return m;
+    RwTexture* tex = RpMaterialGetTexture(m);
+    if (!tex) return m;
+    const char* tname = RwTextureGetName(tex);
+    if (!tname || _strnicmp(tname, "vehiclelights", 13) != 0) return m;
+    const RwRGBA* c = RpMaterialGetColor(m);
+    if (!c) return m;
+    for (const MatDef& d : kMats) {
+        if (c->red != d.r || c->green != d.g || c->blue != d.b) continue;
+        const bool is128 = _stricmp(tname, "vehiclelights128") == 0;
+        RwTexture* lit = nullptr;
+        if (tex->dict) lit = RwTexDictionaryFindNamedTexture(tex->dict, is128 ? "vehiclelightson128" : "vehiclelights_on");
+        const char* where = "own TXD";
+        if (!lit && is128) { lit = CVehicleModelInfo::ms_pLightsTexture; where = "global ms_pLightsTexture"; }
+        Log("model=%d lamp material tex=%s col=%d,%d,%d kind=%d side=%d lit=%p (%s)",
+            gCollectModel, tname, c->red, c->green, c->blue, (int)d.kind, (int)d.side, (void*)lit, lit ? where : "NONE");
+        static_cast<std::vector<LampMat>*>(data)->push_back({ m, tex, lit, &d, m->surfaceProps.ambient, m->surfaceProps.diffuse });
+        // The marker colour only identifies the lamp. SA neutralises just its own four, so without IVF it would tint the
+        // texture in both states (dark lit lens, coloured unlit lens). Neutralise it once, permanently.
+        RwRGBA* mc = (RwRGBA*)c;
+        mc->red = 255; mc->green = 255; mc->blue = 255;
+        return m;
+    }
+    return m;
+}
+
+static RpAtomic* CollectAtomic(RpAtomic* a, void* data) {
+    if (!a) return a;
+    if (RpGeometry* g = RpAtomicGetGeometry(a)) RpGeometryForAllMaterials(g, CollectMaterial, data);
+    return a;
+}
+
+static void UpdateMaterials(CVehicle* v) {
+    CBaseModelInfo* mi = CModelInfo::GetModelInfo(v->m_nModelIndex);
+    if (!mi || !mi->m_pRwObject) return;
+    ModelCache& c = gCache[v->m_nModelIndex];
+    RpClump* templ = reinterpret_cast<RpClump*>(mi->m_pRwObject);
+    if (c.templ != templ) {
+        c.templ = templ;
+        c.mats.clear();
+        gCollectModel = v->m_nModelIndex;
+        RpClumpForAllAtomics(templ, CollectAtomic, &c.mats);
+        if (c.mats.empty()) Log("model=%d: no lamp materials found in the template clump", v->m_nModelIndex);
+    }
+    for (const LampMat& l : c.mats) {
+        if (!l.mat || !l.original) continue;
+        const bool on = MatOn(*l.def) && l.lit;
+        RwTexture* want = on ? l.lit : l.original;
+        if (RpMaterialGetTexture(l.mat) != want) RpMaterialSetTexture(l.mat, want);
+        // From the IVF material log: a lit lamp gets ambient 16 / diffuse 0 (self-lit), an unlit one its original values.
+        const float amb = on ? 16.0f : l.origAmb;
+        const float diff = on ? 0.0f : l.origDiff;
+        if (l.mat->surfaceProps.ambient != amb)  l.mat->surfaceProps.ambient = amb;
+        if (l.mat->surfaceProps.diffuse != diff) l.mat->surfaceProps.diffuse = diff;
+    }
+}
+
+// ------------------------------------------------------------------ SA headlight / taillight positions
+// IVF's headlight / taillight glows (captures: frame = none) use the vehicle structure's dummy positions, not frames.
+// Slots 0..3 hold the SA dummies headlights / taillights / headlights2 / taillights2; instead of relying on their order,
+// front ones are those with y > 0 and rear ones y < 0. A single one is mirrored to the other side.
+static int GetLampPositions(CVehicle* v, bool rear, CVector out[2]) {
+    CVehicleModelInfo* vmi = static_cast<CVehicleModelInfo*>(CModelInfo::GetModelInfo(v->m_nModelIndex));
+    if (!vmi || !vmi->m_pVehicleStruct) return 0;
+    CVector c[4]; int n = 0;
+    for (int i = 0; i < 4; ++i) {
+        const CVector& d = vmi->m_pVehicleStruct->m_avDummyPos[i];
+        if (d.x == 0.0f && d.y == 0.0f && d.z == 0.0f) continue;
+        if (rear ? d.y < 0.0f : d.y > 0.0f) c[n++] = d;
+    }
+    if (n == 0) return 0;
+    out[0] = c[0];
+    // one light per side: take the next candidate that is on the other side, otherwise mirror the first
+    for (int i = 1; i < n; ++i)
+        if ((c[i].x < 0.0f) != (c[0].x < 0.0f) && c[i].x != 0.0f && c[0].x != 0.0f) { out[1] = c[i]; return 2; }
+    out[1] = c[0]; out[1].x = -c[0].x;
+    return 2;
+}
+
+// Rear glows: the game draws a pair (left + mirrored right) for the "taillights" dummy and a second pair for "taillights2".
+// Returns up to 4 positions; pair k uses ids v+8+2k (left) and v+9+2k (right).
+static int GetTailPositions(CVehicle* v, CVector out[4], uint32_t idOff[4]) {
+    CVehicleModelInfo* vmi = static_cast<CVehicleModelInfo*>(CModelInfo::GetModelInfo(v->m_nModelIndex));
+    if (!vmi || !vmi->m_pVehicleStruct) return 0;
+    CVector c[2]; int pairs = 0;
+    for (int i = 0; i < 4 && pairs < 2; ++i) {
+        const CVector& d = vmi->m_pVehicleStruct->m_avDummyPos[i];
+        if (d.x == 0.0f && d.y == 0.0f && d.z == 0.0f) continue;
+        if (d.y < 0.0f) c[pairs++] = d;
+    }
+    int n = 0;
+    for (int k = 0; k < pairs; ++k) {
+        out[n] = c[k];            idOff[n] = 8u + 2u * k + (c[k].x < 0.0f ? 0u : 1u); ++n;
+        out[n] = c[k]; out[n].x = -c[k].x;
+        idOff[n] = 8u + 2u * k + (c[k].x < 0.0f ? 1u : 0u); ++n;
+    }
+    return n;
+}
+
+// ------------------------------------------------------------------ rendering
+// The game's lights-on state: the script/mod override (1 = forced off, 2 = forced on) wins, otherwise the lights flag.
+static bool LightsOn(CVehicle* v) {
+    const unsigned o = v->m_nOverrideLights;
+    if (o == 1) return false;
+    if (o == 2) return true;
+    return v->bLightsOn != 0;
+}
+
+static void ProcessVehicle(CVehicle* v) {
+    if (!v || !v->m_pRwClump || !v->m_matrix) return;
+
+    CVehicle* src = RootOf(v);                      // trailers use the tractor's state
+    const bool driven = src->m_pDriver != nullptr;  // IVF needs a driver
+
+    State* st = FindState(src);
+    const bool playerDrv = driven && src->m_pDriver->IsPlayer();
+    if (playerDrv) st = &GetState(src);
+    if (st) st->lastSeen = CTimer::m_snTimeInMilliseconds;
+
+    bool brake = false, rev = false;
+    if (driven) {
+        brake = src->m_fBreakPedal > 0.0f;
+        rev = src->m_nCurrentGear == 0;           // lit until the gear leaves reverse
+        if (st && playerDrv) { st->brake = brake; st->rev = rev; st->head = LightsOn(src); st->active = true; }
+    }
+    else if (st && st->active) {
+        brake = st->brake; rev = st->rev;           // player got out: lights stay as they were
+    }
+    const bool headOn = (!driven && st && st->active) ? st->head : LightsOn(src);
+    if (playerDrv) {   // log when the player's car changes lights state, to see which field drives it
+        static int lb = -1, lo = -1;
+        if (lb != (int)src->bLightsOn || lo != (int)src->m_nOverrideLights) {
+            lb = src->bLightsOn; lo = src->m_nOverrideLights;
+            Log("player car model=%d bLightsOn=%d override=%d -> lightsOn=%d", src->m_nModelIndex, lb, lo, (int)LightsOn(src));
+        }
+    }
+    const bool live = driven || (st && st->active);
+    const bool fog = live && st && st->fog;
+    int  turn = 0; bool blinkOn = false;
+    if (live && st && st->turn) {
+        turn = st->turn;
+        blinkOn = (((CTimer::m_snTimeInMilliseconds - st->turnStart) / (uint32_t)gTurnDelay) & 1) == 0;
+    }
+    const bool high = live && st && st->highBeam && headOn;
+
+    gLS = LState{ brake, rev, fog, turn, blinkOn, headOn };
+    UpdateMaterials(v);                             // every render, so lit lenses go dark again
+
+    if (!live) return;
+    CMatrix* m = v->m_matrix;
+    CVector cam = TheCamera.GetPosition();
+    {
+        float dx = m->pos.x - cam.x, dy = m->pos.y - cam.y, dz = m->pos.z - cam.z;
+        if (dx * dx + dy * dy + dz * dz > kFarClip * kFarClip) return;
+    }
+    if (!(brake || rev || fog || high || headOn || (turn && blinkOn))) return;
+
+    uint32_t clump = (uint32_t)(uintptr_t)v->m_pRwClump;
+    RwFrame* root = (RwFrame*)((RwObject*)(uintptr_t)clump)->parent;
+    if (!root) return;
+
+    LightDef defs[kMaxLights];
+    int n = CollectLights(root, defs);
+
+    // High beam: replaces the headlight glow with a bigger one (from the captures: radius ~ 1.43 * c instead of ~0.385 * c,
+    // colour ~ (170,170,158) * c, alpha 128, far 270, fade speed 15, c = cosine between the car's forward and the camera).
+    // Ids v+0 / v+1 are the ones IVF used for these glows. SA headlight dummies: "headlights" and "headlights2";
+    // when only one exists it is mirrored.
+    if (high) {
+        CVector hp[2]; int hn = GetLampPositions(v, false, hp);
+        for (int i = 0; i < hn; ++i) {
+            CVector w(m->pos.x + m->right.x * hp[i].x + m->up.x * hp[i].y + m->at.x * hp[i].z,
+                m->pos.y + m->right.y * hp[i].x + m->up.y * hp[i].y + m->at.y * hp[i].z,
+                m->pos.z + m->right.z * hp[i].x + m->up.z * hp[i].y + m->at.z * hp[i].z);
+            float dx = cam.x - w.x, dy = cam.y - w.y, dz = cam.z - w.z;
+            float len = sqrtf(dx * dx + dy * dy + dz * dz);
+            if (len < 0.0001f) continue;
+            float c = (dx * m->up.x + dy * m->up.y + dz * m->up.z) / len;
+            if (c <= 0.0f) continue;
+            if (c > 1.0f) c = 1.0f;
+            CCoronas::RegisterCorona((uint32_t)(uintptr_t)v + (uint32_t)i, v,
+                (uint8_t)(170.0f * c), (uint8_t)(170.0f * c), (uint8_t)(158.0f * c), 128, hp[i], 1.43f * c, 270.0f,
+                CORONATYPE_HEADLIGHT, FLARETYPE_NONE, true, false, 0, c, false, 0.5f, 0, 15.0f, false, false);
+        }
+    }
+
+    // Tail glow, only on cars that have brake light dummies. IVF replaces the game's tail glow (same ids v+8 / v+9, captures at
+    // +0x3337): colour (100,0,0) while the lights are on, alpha 120, far 270, fade speed 15, radius ~ 0.26 * c^2 (c = cosine
+    // between the car's backward direction and the camera). It never gets brighter from braking, and with the lights off it
+    // is black, so the game's own brighter glow under braking is overwritten and only the brake dummies light up.
+    {
+        bool hasBrake = false;
+        for (int i = 0; i < n; ++i) if (defs[i].kind == K_BRAKE) { hasBrake = true; break; }
+        if (hasBrake) {
+            CVector tp[4]; uint32_t tid[4]; int tn = GetTailPositions(v, tp, tid);
+            for (int i = 0; i < tn; ++i) {
+                CVector w(m->pos.x + m->right.x * tp[i].x + m->up.x * tp[i].y + m->at.x * tp[i].z,
+                    m->pos.y + m->right.y * tp[i].x + m->up.y * tp[i].y + m->at.y * tp[i].z,
+                    m->pos.z + m->right.z * tp[i].x + m->up.z * tp[i].y + m->at.z * tp[i].z);
+                float dx = cam.x - w.x, dy = cam.y - w.y, dz = cam.z - w.z;
+                float len = sqrtf(dx * dx + dy * dy + dz * dz);
+                if (len < 0.0001f) continue;
+                float c = -(dx * m->up.x + dy * m->up.y + dz * m->up.z) / len;
+                if (c <= 0.0f) continue;
+                if (c > 1.0f) c = 1.0f;
+                const uint8_t red = headOn ? 120 : 0;
+                CCoronas::RegisterCorona((uint32_t)(uintptr_t)v + tid[i], v,
+                    red, 0, 0, 160, tp[i], 0.30f * c * c, 270.0f,
+                    CORONATYPE_HEADLIGHT, FLARETYPE_NONE, true, false, 0, c, false, 0.5f, 0, 15.0f, false, false);
+            }
+        }
+    }
+
+    for (int i = 0; i < n; ++i) {
+        const LightDef& L = defs[i];
+        bool on = false;
+        switch (L.kind) {
+        case K_BRAKE:   on = brake; break;
+        case K_REVERSE: on = rev;   break;
+        case K_FOG:     on = fog;   break;
+        case K_TURN:    on = blinkOn && (turn == 3 || (turn == 1 && L.side == S_L) || (turn == 2 && L.side == S_R)); break;
+        default:        break;
+        }
+        if (!on) continue;
+
+        CVector pos;
+        if (!VehicleSpacePos(L.frame, root, &pos)) continue;
+
+        float alpha = kMaxAlpha;
+        if (!L.omni) {
+            // world position of the light and of its facing, then the angle to the camera
+            CVector w(m->pos.x + m->right.x * pos.x + m->up.x * pos.y + m->at.x * pos.z,
+                m->pos.y + m->right.y * pos.x + m->up.y * pos.y + m->at.y * pos.z,
+                m->pos.z + m->right.z * pos.x + m->up.z * pos.y + m->at.z * pos.z);
+            float dx = cam.x - w.x, dy = cam.y - w.y, dz = cam.z - w.z;
+            float len = sqrtf(dx * dx + dy * dy + dz * dz);
+            if (len < 0.0001f) continue;
+            // up = vehicle forward in SA matrices
+            float fx = m->right.x * L.faceR + m->up.x * L.faceF;
+            float fy = m->right.y * L.faceR + m->up.y * L.faceF;
+            float fz = m->right.z * L.faceR + m->up.z * L.faceF;
+            float c = (dx * fx + dy * fy + dz * fz) / len;
+            float k = 2.0f * c;
+            if (k <= 0.0f) continue;
+            if (k > 1.0f) k = 1.0f;
+            alpha = kMaxAlpha * k;
+        }
+        if (alpha < 1.0f) continue;
+
+        uint32_t id = (uint32_t)(uintptr_t)L.frame ^ 0x5A5A5A5Au;
+        RegCorona(id, v, L.r, L.g, L.b, (uint8_t)(alpha + 0.5f), pos, L.radius);
+    }
+}
+
+// ------------------------------------------------------------------ plugin
+class LightsLite {
+public:
+    LightsLite() {
+        Events::initGameEvent += [] { LoadIni(); };
+        Events::gameProcessEvent += [] { ProcessInput(); };
+        Events::vehicleRenderEvent += [](CVehicle* v) { ProcessVehicle(v); };
+    }
+} gLightsLite;
