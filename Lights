@@ -12,14 +12,14 @@
 //   far clip 150, reflection on, LOS off, pull 0.5, fade speed 50 (the same args IVF passes)
 //
 // Light materials: vehiclelights128 -> vehiclelightson128, or vehiclelights -> vehiclelights_on from the car's own TXD.
-// Not done yet: shadow textures, night/allday/day materials, hubs, spoiler, steer.
+// Shadows (from the IVF captures): ImVehFt\shadows\taillight.png / headlight_l.png, drawn with CShadows::StoreShadowToBeRendered.
+// Not done yet: night/allday/day materials, hubs, spoiler, steer.
 
 #include <windows.h>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <cmath>
-#include <cstdarg>
 #include <unordered_map>
 #include <vector>
 
@@ -31,10 +31,14 @@
 #include "CTimer.h"
 #include "CCamera.h"
 #include "CWorld.h"
+#include "CPools.h"
 #include "NodeName.h"   // GetFrameNodeName
+#include <wincodec.h>     // PNG loading for the shadow textures
 
 using namespace plugin;
 
+#pragma comment(lib, "windowscodecs.lib")
+#pragma comment(lib, "ole32.lib")
 #pragma comment(lib, "user32.lib")   // GetAsyncKeyState, GetForegroundWindow, GetWindowThreadProcessId
 
 // ------------------------------------------------------------------ config
@@ -76,6 +80,8 @@ struct LightDef {
     uint8_t  r, g, b;
     float    radius;
     bool     omni;          // _prm type 2: point light, no angle fade
+    uint8_t  stype;         // _prm T: 0 directional, 1 inverse directional, 2 point light
+    uint8_t  ssize;         // _prm S: shadow size 0..15 (0 = no shadow)
     float    faceR, faceF;  // facing in vehicle space (right, forward weights)
 };
 
@@ -103,6 +109,10 @@ static bool ParseLight(const char* nm, LightDef& L) {
     if (!p) return false;
 
     L.kind = kind; L.omni = false;
+    // shadow defaults (IVF readme: indicators and fog lights directional, brake and reverse lights inversed). The capture of a car with
+    // default indicators shows a shadow of size 0.6 = 6 * 0.1; no shadow was seen for the default brake lights.
+    L.stype = (kind == K_BRAKE || kind == K_REVERSE) ? 1 : 0;
+    L.ssize = (kind == K_TURN) ? 6 : 0;
     const char* rest = nullptr;
     if (kind == K_TURN) {
         char a = p[0], b = p[1];
@@ -143,6 +153,8 @@ static bool ParseLight(const char* nm, LightDef& L) {
             L.g = (uint8_t)(d[2] * 16 + d[3]);
             L.b = (uint8_t)(d[4] * 16 + d[5]);
             if (d[6] == 2) L.omni = true;
+            L.stype = (uint8_t)(d[6] > 2 ? 0 : d[6]);
+            L.ssize = (uint8_t)d[8];
             C = d[7];
         }
     }
@@ -357,17 +369,6 @@ static bool MatOn(const MatDef& d) {
     return false;
 }
 
-// diagnostic log (LightsLite.log in the game folder), max 200 lines
-static int gLogLines = 0;
-static void Log(const char* fmt, ...) {
-    if (gLogLines >= 200) return;
-    FILE* f = fopen("LightsLite.log", "a");
-    if (!f) return;
-    ++gLogLines;
-    va_list ap; va_start(ap, fmt); vfprintf(f, fmt, ap); va_end(ap);
-    fputc('\n', f); fclose(f);
-}
-
 struct LampMat {
     RpMaterial* mat;
     RwTexture* original;
@@ -380,7 +381,6 @@ struct ModelCache {
     std::vector<LampMat> mats;
 };
 static std::unordered_map<int, ModelCache> gCache;
-static int gCollectModel = 0;
 
 static RpMaterial* CollectMaterial(RpMaterial* m, void* data) {
     if (!m) return m;
@@ -395,10 +395,7 @@ static RpMaterial* CollectMaterial(RpMaterial* m, void* data) {
         const bool is128 = _stricmp(tname, "vehiclelights128") == 0;
         RwTexture* lit = nullptr;
         if (tex->dict) lit = RwTexDictionaryFindNamedTexture(tex->dict, is128 ? "vehiclelightson128" : "vehiclelights_on");
-        const char* where = "own TXD";
-        if (!lit && is128) { lit = CVehicleModelInfo::ms_pLightsTexture; where = "global ms_pLightsTexture"; }
-        Log("model=%d lamp material tex=%s col=%d,%d,%d kind=%d side=%d lit=%p (%s)",
-            gCollectModel, tname, c->red, c->green, c->blue, (int)d.kind, (int)d.side, (void*)lit, lit ? where : "NONE");
+        if (!lit && is128) lit = CVehicleModelInfo::ms_pLightsTexture;
         static_cast<std::vector<LampMat>*>(data)->push_back({ m, tex, lit, &d, m->surfaceProps.ambient, m->surfaceProps.diffuse });
         // The marker colour only identifies the lamp. SA neutralises just its own four, so without IVF it would tint the
         // texture in both states (dark lit lens, coloured unlit lens). Neutralise it once, permanently.
@@ -423,9 +420,7 @@ static void UpdateMaterials(CVehicle* v) {
     if (c.templ != templ) {
         c.templ = templ;
         c.mats.clear();
-        gCollectModel = v->m_nModelIndex;
         RpClumpForAllAtomics(templ, CollectAtomic, &c.mats);
-        if (c.mats.empty()) Log("model=%d: no lamp materials found in the template clump", v->m_nModelIndex);
     }
     for (const LampMat& l : c.mats) {
         if (!l.mat || !l.original) continue;
@@ -491,7 +486,126 @@ static bool LightsOn(CVehicle* v) {
     return v->bLightsOn != 0;
 }
 
-static void ProcessVehicle(CVehicle* v) {
+
+// ------------------------------------------------------------------ shadows
+// IVF draws its shadows with CShadows::StoreShadowToBeRendered (0x707390), type 2, once per frame:
+//   taillight shadow: texture taillight.png, centre = rear dummy pair middle, moved back by ~1.40, front = fwd*1.35, side = right*1.4894,
+//                     intensity 1, colour (r,0,0) with r = 10 (lights off) / 14 (brake) / 50 (lights on) / 70 (lights on + brake), zDist 2
+//   headlight (high beam only here; the game already draws the normal one): headlight_l.png, centre = front dummy pair middle, moved
+//                     forward by 8.657 + 0.98 and up by 2.2, front = fwd*8.657, side = right*8.657, intensity 255, (60,60,60), zDist 6
+//   indicator shadow: taillight.png, colour (63,38,0), intensity 1, zDist 2, centre = lamp + 0.594 outward along the diagonal
+//                     (sign(x), sign(y)) / sqrt2, front = -that, side = that rotated by +90 degrees * 0.66 / 0.594
+typedef void(__cdecl* StoreShadowFn)(unsigned char type, RwTexture* tex, CVector* pos, float frontX, float frontY, float sideX, float sideY,
+    short intensity, unsigned char r, unsigned char g, unsigned char b, float zDist, bool water, float scale,
+    void* realTime, bool buildings);
+static const StoreShadowFn StoreShadow = (StoreShadowFn)0x707390;
+
+static RwTexture* gTexTail = nullptr;
+static RwTexture* gTexHighL = nullptr;
+static RwTexture* gTexPoint = nullptr;
+static bool gTexTried = false;
+
+static RwTexture* LoadPngTexture(const wchar_t* path, const char* name) {
+    RwTexture* result = nullptr;
+    HRESULT hrInit = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    IWICImagingFactory* fac = nullptr;
+    if (SUCCEEDED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&fac)))) {
+        IWICBitmapDecoder* dec = nullptr;
+        if (SUCCEEDED(fac->CreateDecoderFromFilename(path, nullptr, GENERIC_READ, WICDecodeMetadataCacheOnDemand, &dec))) {
+            IWICBitmapFrameDecode* fr = nullptr;
+            if (SUCCEEDED(dec->GetFrame(0, &fr))) {
+                IWICFormatConverter* conv = nullptr;
+                if (SUCCEEDED(fac->CreateFormatConverter(&conv)) &&
+                    SUCCEEDED(conv->Initialize(fr, GUID_WICPixelFormat32bppBGRA, WICBitmapDitherTypeNone, nullptr, 0.0, WICBitmapPaletteTypeCustom))) {
+                    UINT w = 0, h = 0; conv->GetSize(&w, &h);
+                    if (w > 0 && h > 0 && w <= 2048 && h <= 2048) {
+                        RwRaster* ras = RwRasterCreate(w, h, 32, rwRASTERTYPETEXTURE | rwRASTERFORMAT8888);
+                        if (ras) {
+                            uint8_t* dst = (uint8_t*)RwRasterLock(ras, 0, rwRASTERLOCKWRITE);
+                            if (dst) {
+                                const int stride = ras->stride;
+                                bool ok = true;
+                                for (UINT y = 0; y < h && ok; ++y) {
+                                    WICRect rc = { 0, (INT)y, (INT)w, 1 };
+                                    ok = SUCCEEDED(conv->CopyPixels(&rc, w * 4, w * 4, dst + (size_t)y * stride));
+                                }
+                                RwRasterUnlock(ras);
+                                if (ok) {
+                                    result = RwTextureCreate(ras);
+                                    if (result) {
+                                        strncpy(result->name, name, sizeof result->name - 1);
+                                        RwTextureSetFilterMode(result, rwFILTERLINEAR);
+                                        RwTextureSetAddressing(result, rwTEXTUREADDRESSCLAMP);
+                                    }
+                                }
+                            }
+                            if (!result) RwRasterDestroy(ras);
+                        }
+                    }
+                }
+                if (conv) conv->Release();
+                fr->Release();
+            }
+            dec->Release();
+        }
+        fac->Release();
+    }
+    if (SUCCEEDED(hrInit)) CoUninitialize();
+    return result;
+}
+
+static void LoadShadowTextures() {
+    if (gTexTried) return;
+    gTexTried = true;
+    gTexTail = LoadPngTexture(L"ImVehFt\\shadows\\taillight.png", "IVF_texTaillight");
+    gTexHighL = LoadPngTexture(L"ImVehFt\\shadows\\headlight_l.png", "IVF_texHeadlightL");
+    gTexPoint = LoadPngTexture(L"ImVehFt\\shadows\\pointlight.png", "IVF_texPointlight");
+}
+
+// car-frame (right, forward, up) position and (right, forward) front/side vectors -> StoreShadowToBeRendered
+static void CarShadow(CMatrix* m, RwTexture* tex, float lx, float ly, float lz, float fr, float ff, float sr, float sf,
+    short intensity, uint8_t r, uint8_t g, uint8_t b, float zDist) {
+    if (!tex) return;
+    CVector pos(m->pos.x + m->right.x * lx + m->up.x * ly + m->at.x * lz,
+        m->pos.y + m->right.y * lx + m->up.y * ly + m->at.y * lz,
+        m->pos.z + m->right.z * lx + m->up.z * ly + m->at.z * lz);
+    StoreShadow(2, tex, &pos,
+        m->right.x * fr + m->up.x * ff, m->right.y * fr + m->up.y * ff,
+        m->right.x * sr + m->up.x * sf, m->right.y * sr + m->up.y * sf,
+        intensity, r, g, b, zDist, false, 1.0f, nullptr, true);
+}
+
+// ------------------------------------------------------------------ native headlight shadow (suppressed while the high beam is on)
+// The game CShadows::StoreCarLightShadow (0x70C750) is called from the headlight code of every vehicle. All of its call sites are
+// redirected here; the high-beam shadow replaces it for the cars in gHighVeh, so the two no longer stack on top of each other.
+typedef void(__cdecl* StoreCarLightFn)(CVehicle*, int, RwTexture*, CVector*, float, float, float, float,
+    unsigned char, unsigned char, unsigned char, float);
+static const StoreCarLightFn OrigStoreCarLight = (StoreCarLightFn)0x70C750;
+static CVehicle* gHighVeh[16]; static int gHighCount = 0;
+
+static void __cdecl HookStoreCarLight(CVehicle* v, int id, RwTexture* t, CVector* p, float fx, float fy, float sx, float sy,
+    unsigned char r, unsigned char g, unsigned char b, float maxAngle) {
+    for (int i = 0; i < gHighCount; ++i) if (gHighVeh[i] == v) return;
+    OrigStoreCarLight(v, id, t, p, fx, fy, sx, sy, r, g, b, maxAngle);
+}
+
+static void HookNativeCarLightShadow() {
+    for (uintptr_t a = 0x401000; a < 0x857000 - 5; ++a) {
+        __try {
+            if (*(uint8_t*)a != 0xE8) continue;
+            if ((uintptr_t)(a + 5 + *(int32_t*)(a + 1)) != 0x70C750) continue;
+            DWORD old;
+            if (!VirtualProtect((void*)a, 5, PAGE_EXECUTE_READWRITE, &old)) continue;
+            *(int32_t*)(a + 1) = (int32_t)((uintptr_t)&HookStoreCarLight - (a + 5));
+            VirtualProtect((void*)a, 5, old, &old);
+        }
+        __except (EXCEPTION_EXECUTE_HANDLER) {}
+    }
+}
+
+// shadowPass = true: called from the process update (shadows only, runs for every live vehicle even when it is off screen);
+// false: from the render event (materials and coronas).
+static void ProcessVehicle(CVehicle* v, bool shadowPass) {
     if (!v || !v->m_pRwClump || !v->m_matrix) return;
 
     CVehicle* src = RootOf(v);                      // trailers use the tractor's state
@@ -512,13 +626,6 @@ static void ProcessVehicle(CVehicle* v) {
         brake = st->brake; rev = st->rev;           // player got out: lights stay as they were
     }
     const bool headOn = (!driven && st && st->active) ? st->head : LightsOn(src);
-    if (playerDrv) {   // log when the player's car changes lights state, to see which field drives it
-        static int lb = -1, lo = -1;
-        if (lb != (int)src->bLightsOn || lo != (int)src->m_nOverrideLights) {
-            lb = src->bLightsOn; lo = src->m_nOverrideLights;
-            Log("player car model=%d bLightsOn=%d override=%d -> lightsOn=%d", src->m_nModelIndex, lb, lo, (int)LightsOn(src));
-        }
-    }
     const bool live = driven || (st && st->active);
     const bool fog = live && st && st->fog;
     int  turn = 0; bool blinkOn = false;
@@ -529,7 +636,7 @@ static void ProcessVehicle(CVehicle* v) {
     const bool high = live && st && st->highBeam && headOn;
 
     gLS = LState{ brake, rev, fog, turn, blinkOn, headOn };
-    UpdateMaterials(v);                             // every render, so lit lenses go dark again
+    if (!shadowPass) UpdateMaterials(v);            // every render, so lit lenses go dark again
 
     if (!live) return;
     CMatrix* m = v->m_matrix;
@@ -547,13 +654,19 @@ static void ProcessVehicle(CVehicle* v) {
     LightDef defs[kMaxLights];
     int n = CollectLights(root, defs);
 
+    const bool shadowsNow = shadowPass, coronas = !shadowPass;
+    if (shadowsNow) {
+        LoadShadowTextures();
+        if (high && gHighCount < 16) gHighVeh[gHighCount++] = v;   // the native headlight shadow stays off for this car
+    }
+
     // High beam: replaces the headlight glow with a bigger one (from the captures: radius ~ 1.43 * c instead of ~0.385 * c,
     // colour ~ (170,170,158) * c, alpha 128, far 270, fade speed 15, c = cosine between the car's forward and the camera).
     // Ids v+0 / v+1 are the ones IVF used for these glows. SA headlight dummies: "headlights" and "headlights2";
     // when only one exists it is mirrored.
     if (high) {
         CVector hp[2]; int hn = GetLampPositions(v, false, hp);
-        for (int i = 0; i < hn; ++i) {
+        for (int i = 0; i < hn && coronas; ++i) {
             CVector w(m->pos.x + m->right.x * hp[i].x + m->up.x * hp[i].y + m->at.x * hp[i].z,
                 m->pos.y + m->right.y * hp[i].x + m->up.y * hp[i].y + m->at.y * hp[i].z,
                 m->pos.z + m->right.z * hp[i].x + m->up.z * hp[i].y + m->at.z * hp[i].z);
@@ -567,6 +680,10 @@ static void ProcessVehicle(CVehicle* v) {
                 (uint8_t)(170.0f * c), (uint8_t)(170.0f * c), (uint8_t)(158.0f * c), 128, hp[i], 1.43f * c, 270.0f,
                 CORONATYPE_HEADLIGHT, FLARETYPE_NONE, true, false, 0, c, false, 0.5f, 0, 15.0f, false, false);
         }
+        if (shadowsNow && hn > 0) {   // high-beam shadow, measured from the headlight dummies (middle of the pair)
+            const float cx = 0.5f * (hp[0].x + hp[1].x), cy = hp[0].y + 8.657f + 0.98f, cz = hp[0].z + 2.2f;
+            CarShadow(m, gTexHighL, cx, cy, cz, 0.0f, 8.657f, 8.657f, 0.0f, 255, 60, 60, 60, 6.0f);
+        }
     }
 
     // Tail glow, only on cars that have brake light dummies. IVF replaces the game's tail glow (same ids v+8 / v+9, captures at
@@ -578,7 +695,15 @@ static void ProcessVehicle(CVehicle* v) {
         for (int i = 0; i < n; ++i) if (defs[i].kind == K_BRAKE) { hasBrake = true; break; }
         if (hasBrake) {
             CVector tp[4]; uint32_t tid[4]; int tn = GetTailPositions(v, tp, tid);
-            for (int i = 0; i < tn; ++i) {
+            if (shadowsNow && tn > 0 && (headOn || brake)) {   // taillight shadow, measured from the rear dummies
+                float ymin = tp[0].y, zsum = 0.0f, xsum = 0.0f;
+                for (int i = 0; i < tn; ++i) { if (tp[i].y < ymin) ymin = tp[i].y; zsum += tp[i].z; xsum += tp[i].x; }
+                const float cx = xsum / tn, cy = ymin - 1.40f, cz = zsum / tn;
+                const bool lit = src->bLightsOn != 0;   // the capture follows the lights flag here, not the override
+                const uint8_t red = brake ? (lit ? 70 : 14) : (lit ? 50 : 10);
+                CarShadow(m, gTexTail, cx, cy, cz, 0.0f, 1.35f, 1.4894f, 0.0f, 1, red, 0, 0, 2.0f);
+            }
+            for (int i = 0; i < tn && coronas; ++i) {
                 CVector w(m->pos.x + m->right.x * tp[i].x + m->up.x * tp[i].y + m->at.x * tp[i].z,
                     m->pos.y + m->right.y * tp[i].x + m->up.y * tp[i].y + m->at.y * tp[i].z,
                     m->pos.z + m->right.z * tp[i].x + m->up.z * tp[i].y + m->at.z * tp[i].z);
@@ -611,6 +736,20 @@ static void ProcessVehicle(CVehicle* v) {
         CVector pos;
         if (!VehicleSpacePos(L.frame, root, &pos)) continue;
 
+        if (shadowsNow && L.ssize > 0) {   // _prm shadow: type T (texture / direction), size S, colour = light colour / 4 (as in the capture)
+            const float sz = L.ssize * 0.1f;
+            const uint8_t sr = L.r >> 2, sg = L.g >> 2, sb = L.b >> 2;
+            if (L.stype == 2) {          // point light: pointlight.png centred on the lamp
+                CarShadow(m, gTexPoint, pos.x, pos.y, pos.z, 0.0f, sz, sz * 1.1f, 0.0f, 1, sr, sg, sb, 2.0f);
+            }
+            else {                     // directional: diagonal away from the car (inverse types go the other way), measured from the lamp
+                float dx = (pos.x < 0.0f ? -0.70711f : 0.70711f), dy = (pos.y < 0.0f ? -0.70711f : 0.70711f);
+                if (L.stype == 1) { dx = -dx; dy = -dy; }
+                const float cx = pos.x + dx * sz, cy = pos.y + dy * sz;
+                CarShadow(m, gTexTail, cx, cy, pos.z, -dx * sz, -dy * sz, -dy * sz * 1.1f, dx * sz * 1.1f, 1, sr, sg, sb, 2.0f);
+            }
+        }
+
         float alpha = kMaxAlpha;
         if (!L.omni) {
             // world position of the light and of its facing, then the angle to the camera
@@ -633,7 +772,7 @@ static void ProcessVehicle(CVehicle* v) {
         if (alpha < 1.0f) continue;
 
         uint32_t id = (uint32_t)(uintptr_t)L.frame ^ 0x5A5A5A5Au;
-        RegCorona(id, v, L.r, L.g, L.b, (uint8_t)(alpha + 0.5f), pos, L.radius);
+        if (coronas) RegCorona(id, v, L.r, L.g, L.b, (uint8_t)(alpha + 0.5f), pos, L.radius);
     }
 }
 
@@ -641,8 +780,21 @@ static void ProcessVehicle(CVehicle* v) {
 class LightsLite {
 public:
     LightsLite() {
-        Events::initGameEvent += [] { LoadIni(); };
-        Events::gameProcessEvent += [] { ProcessInput(); };
-        Events::vehicleRenderEvent += [](CVehicle* v) { ProcessVehicle(v); };
+        Events::initGameEvent += [] { LoadIni(); HookNativeCarLightShadow(); };
+        Events::gameProcessEvent += [] {
+            ProcessInput();
+            gHighCount = 0;
+            auto* pool = CPools::ms_pVehiclePool;
+            if (pool) for (int i = 0; i < pool->m_nSize; ++i) {
+                CVehicle* v = pool->GetAt(i);
+                if (!v) continue;
+                if (State* ks = FindState(RootOf(v))) ks->lastSeen = CTimer::m_snTimeInMilliseconds;   // vehicles that still exist keep their state
+                ProcessVehicle(v, true);
+            }
+            // states of vehicles that no longer exist are dropped
+            for (auto it = gStates.begin(); it != gStates.end(); )
+                it = (CTimer::m_snTimeInMilliseconds - it->second.lastSeen > 5000) ? gStates.erase(it) : std::next(it);
+            };
+        Events::vehicleRenderEvent += [](CVehicle* v) { ProcessVehicle(v, false); };
     }
 } gLightsLite;
