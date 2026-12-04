@@ -62,6 +62,7 @@ static const float kTailSideRef = 1.4894f;
 static const float kTailFrontRef = 1.35f;
 static const float kTailBackGap = 0.05f;
 static const float kTailShadowMin = 0.6f;
+static const float kHighHalogenR = 150.0f, kHighHalogenG = 165.0f, kHighHalogenB = 205.0f;   // high-beam glow colour for halogen cars
 static const float kHighShadowScale = 0.93f;   // size of the high-beam shadow (1.0 = the IVF size)
 
 // One line to change if the corona sprite looks wrong (the capture only has a texture pointer, not its index).
@@ -960,6 +961,9 @@ static void ProcessVehicle(CVehicle* v, bool shadowPass) {
     // when only one exists it is mirrored.
     if (high) {
         CVector hp[2]; int hn = GetLampPositions(v, false, hp);
+        // halogen headlights (handling flag) have a bluish glow, the others the yellowish one
+        const bool halogen = v->m_nHandlingFlags.bHalogenLights;
+        const float hr = halogen ? kHighHalogenR : 170.0f, hg = halogen ? kHighHalogenG : 170.0f, hb = halogen ? kHighHalogenB : 158.0f;
         for (int i = 0; i < hn&& coronas; ++i) {
             if (broken & (hp[i].x < 0.0f ? 1 : 2)) continue;      // that lamp is broken
             CVector w(m->pos.x + m->right.x * hp[i].x + m->up.x * hp[i].y + m->at.x * hp[i].z,
@@ -972,7 +976,7 @@ static void ProcessVehicle(CVehicle* v, bool shadowPass) {
             if (c <= 0.0f) continue;
             if (c > 1.0f) c = 1.0f;
             CCoronas::RegisterCorona((uint32_t)(uintptr_t)v + (uint32_t)i, v,
-                (uint8_t)(170.0f * c), (uint8_t)(170.0f * c), (uint8_t)(158.0f * c), 128, hp[i], 1.43f * c, 270.0f,
+                (uint8_t)(hr * c), (uint8_t)(hg * c), (uint8_t)(hb * c), 128, hp[i], 1.43f * c, 270.0f,
                 CORONATYPE_HEADLIGHT, FLARETYPE_NONE, true, false, 0, c, false, 0.5f, 0, 15.0f, false, false);
         }
         if (shadowsNow && highShadow && hn > 0) {   // high-beam shadow, measured from the headlight dummies (middle of the pair)
