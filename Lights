@@ -20,6 +20,8 @@
 #include <cstdio>
 #include <cstring>
 #include <cmath>
+#include <algorithm>
+#include <utility>
 #include <unordered_map>
 #include <vector>
 
@@ -32,6 +34,10 @@
 #include "CCamera.h"
 #include "CWorld.h"
 #include "CPools.h"
+#include "CMenuManager.h"   // FrontEndMenuManager
+#include "CPad.h"
+#include "CAutomobile.h"    // owns m_damageManager (cars, trucks, quads, trailers, planes, helis)
+#include "CDamageManager.h" // light damage status
 #include "NodeName.h"   // GetFrameNodeName
 #include <wincodec.h>     // PNG loading for the shadow textures
 
@@ -44,6 +50,20 @@ using namespace plugin;
 // ------------------------------------------------------------------ config
 static const float kMaxAlpha = 80.0f;
 static const float kFarClip = 150.0f;
+
+// Shadow budget. CShadows only keeps a small fixed number of stored shadows per frame, so shadows are stored nearest vehicle first
+// and not at all for vehicles that are well behind the camera.
+static const float kShadowBehindMargin = 20.0f;
+
+// Tail shadow size. Reference values are from the capture: side = 1.4894 (= 2 * |x| of the taillight dummy), front = 1.35, centre
+// = 1.40 behind the rearmost dummy (= front + 0.05). Everything is scaled from the side size, which is 2 * the largest |x| of the
+// rear dummies. kTailShadowMin is the floor for vehicles whose rear dummy sits on x = 0 (bikes).
+static const float kTailSideRef = 1.4894f;
+static const float kTailFrontRef = 1.35f;
+static const float kTailBackGap = 0.05f;
+static const float kTailShadowMin = 0.6f;
+static const float kHighShadowScale = 0.93f;   // size of the high-beam shadow (1.0 = the IVF size)
+
 // One line to change if the corona sprite looks wrong (the capture only has a texture pointer, not its index).
 static void RegCorona(uint32_t id, CVehicle* v, uint8_t r, uint8_t g, uint8_t b, uint8_t a, CVector& pos, float radius) {
     CCoronas::RegisterCorona(id, v, r, g, b, a, pos, radius, kFarClip,
@@ -51,6 +71,7 @@ static void RegCorona(uint32_t id, CVehicle* v, uint8_t r, uint8_t g, uint8_t b,
 }
 
 static int gTurnDelay = 500;
+static bool gDebug = false;   // [LIGHTSLITE] debug=1 in ImVehFt.ini: writes LightsLite.log next to the exe
 static int gKeyFog = 74, gKeyTurnL = 90, gKeyTurnR = 67, gKeyHazard = 8, gKeyTurnOff = 88, gKeyHeadlight = 71;
 
 static void LoadIni() {
@@ -67,6 +88,7 @@ static void LoadIni() {
     gKeyTurnOff = GetPrivateProfileIntA("CONTROL", "key_turnl_0", gKeyTurnOff, path);
     gKeyHeadlight = GetPrivateProfileIntA("CONTROL", "key_headlight", gKeyHeadlight, path);
     if (gTurnDelay < 50) gTurnDelay = 50;
+    gDebug = GetPrivateProfileIntA("LIGHTSLITE", "debug", 0, path) != 0;
 }
 
 // ------------------------------------------------------------------ light definitions
@@ -80,6 +102,8 @@ struct LightDef {
     uint8_t  r, g, b;
     float    radius;
     bool     omni;          // _prm type 2: point light, no angle fade
+    uint8_t  pos;           // indicators only: 0 front, 1 middle, 2 rear
+    bool     alive;         // false when the body part carrying the dummy has been blown off
     uint8_t  stype;         // _prm T: 0 directional, 1 inverse directional, 2 point light
     uint8_t  ssize;         // _prm S: shadow size 0..15 (0 = no shadow)
     float    faceR, faceF;  // facing in vehicle space (right, forward weights)
@@ -118,6 +142,7 @@ static bool ParseLight(const char* nm, LightDef& L) {
         char a = p[0], b = p[1];
         if ((a != 'l' && a != 'r') || (b != 'f' && b != 'm' && b != 'r')) return false;
         L.side = (a == 'l') ? S_L : S_R;
+        L.pos = (b == 'f') ? 0 : (b == 'm') ? 1 : 2;
         // facing from the captures: front = 60 deg outward, middle = 135 deg (back, outward), rear = straight back
         if (b == 'f') { L.faceF = 0.5f;     L.faceR = (a == 'l') ? -0.8660254f : 0.8660254f; }
         else if (b == 'm') { L.faceF = -0.70711f; L.faceR = (a == 'l') ? -0.70711f : 0.70711f; }
@@ -128,6 +153,7 @@ static bool ParseLight(const char* nm, LightDef& L) {
         char a = p[0];
         if (a != 'l' && a != 'r') return false;
         L.side = (a == 'l') ? S_L : S_R;
+        L.pos = 0;
         L.faceR = 0.0f;
         L.faceF = (kind == K_FOG) ? 1.0f : -1.0f;
         rest = p + 1;
@@ -183,6 +209,131 @@ static bool IsEmptyFrame(RwFrame* f) {
     return *(uintptr_t*)listHead == listHead;
 }
 
+// A dummy rides on a body component (bumper, door, bonnet, boot ...). When that component is blown off the game hides its atomics
+// (SetComponentVisibility(component, 0)) but leaves the frame, and the dummy with it, in the clump, so the light would keep
+// glowing in mid-air, and a part that is only damaged swaps its _ok model for the _dam one. A dummy counts as gone when a part it hangs
+// under (bonnet_dummy, bump_rear_dummy ...) is not showing its intact model (see PartAlive).
+struct PartScan { int atomics; int shown; };
+static RwObject* PartScanCB(RwObject* o, void* data) {
+    PartScan* s = (PartScan*)data;
+    if (o->type == 1) {                    // rpATOMIC
+        ++s->atomics;
+        if (o->flags & 4) ++s->shown;      // rpATOMICRENDER
+    }
+    return o;
+}
+
+// The vehicle's damage manager (cars, trucks, quads, trailers, planes, helis). Bikes, boats and trains have none in SA.
+static CDamageManager* DamageOf(CVehicle* v) {
+    switch (v->m_nVehicleSubClass) {
+    case VEHICLE_BOAT:
+    case VEHICLE_TRAIN:
+    case VEHICLE_BIKE:
+    case VEHICLE_BMX:
+        return nullptr;
+    default:
+        return &static_cast<CAutomobile*>(v)->m_damageManager;
+    }
+}
+
+// The game's own record of what is bashed or gone, per door / panel (0 = intact; 1, 2 = bashed; 3 = gone). It is what decides whether the
+// _ok or the _dam model of a part is shown. The getters are called with a plain unsigned index so it does not matter what their enum
+// types are called; if they cannot be called that way, the raw layout of CDamageManager is read instead (doors: bytes 9..14,
+// panels: 4 bits each in the dword at 0x14).
+// An index that converts to whatever enum (or integer) the getter's parameter is. A plain unsigned does not convert to an enum
+// parameter, which made the first overloads below drop out and the raw-layout fallback be used instead of the game's getters.
+struct AnyIdx { unsigned v; template<class T> operator T() const { return static_cast<T>(v); } };
+template<class D> static auto DoorStatus(D* d, unsigned i, int) -> decltype((int)d->GetDoorStatus(AnyIdx{ i })) { return (int)d->GetDoorStatus(AnyIdx{ i }); }
+template<class D> static int  DoorStatus(D* d, unsigned i, ...) { return (int)((const uint8_t*)d)[9 + i]; }
+template<class D> static auto PanelStatus(D* d, unsigned i, int) -> decltype((int)d->GetPanelStatus(AnyIdx{ i })) { return (int)d->GetPanelStatus(AnyIdx{ i }); }
+template<class D> static int  PanelStatus(D* d, unsigned i, ...) { return (int)((*(const uint32_t*)((const uint8_t*)d + 0x14) >> (4 * i)) & 0xF); }
+
+struct PartMap { const char* name; uint8_t panel; uint8_t idx; };   // panel: 0 = door entry, 1 = panel entry
+static const PartMap kParts[] = {
+    { "bonnet_dummy", 0, 0 }, { "boot_dummy", 0, 1 },
+    { "door_lf_dummy", 0, 2 }, { "door_rf_dummy", 0, 3 }, { "door_lr_dummy", 0, 4 }, { "door_rr_dummy", 0, 5 },
+    { "wing_lf_dummy", 1, 0 }, { "wing_rf_dummy", 1, 1 }, { "wing_lr_dummy", 1, 2 }, { "wing_rr_dummy", 1, 3 },
+    { "windscreen_dummy", 1, 4 }, { "bump_front_dummy", 1, 5 }, { "bump_rear_dummy", 1, 6 },
+};
+// A light on a part is off once the part's status reaches this.
+static const int kPartDamaged = 1;
+
+static bool PartAlive(RwFrame* frame, RwFrame* root, CDamageManager* dm) {
+    __try {
+        RwFrame* a = (RwFrame*)frame->object.parent;
+        for (int i = 0; i < 64 && a && a != root; ++i, a = (RwFrame*)a->object.parent) {
+            // damage status of the part this dummy hangs under (bonnet_dummy, bump_rear_dummy ...)
+            if (dm) {
+                char pn[48];
+                if (NameLower(a, pn, sizeof pn)) {
+                    for (const PartMap& p : kParts) {
+                        if (strcmp(pn, p.name) != 0) continue;
+                        const int st = p.panel ? PanelStatus(dm, p.idx, 0) : DoorStatus(dm, p.idx, 0);
+                        if (st >= kPartDamaged) return false;
+                        break;
+                    }
+                }
+            }
+            // What the game actually shows: the part's atomics live on the child frames "<part>_ok" and "<part>_dam" of the part's
+            // dummy frame (SetComponentVisibility toggles those). Intact = the _ok model is rendered and no _dam model is.
+            int guard = 0;
+            for (RwFrame* c = (RwFrame*)a->child; c && guard < 64; c = (RwFrame*)c->next, ++guard) {
+                char cn[48];
+                if (!NameLower(c, cn, sizeof cn)) continue;
+                const size_t len = strlen(cn);
+                const bool isOk = len > 3 && strcmp(cn + len - 3, "_ok") == 0;
+                const bool isDam = len > 4 && strcmp(cn + len - 4, "_dam") == 0;
+                if (!isOk && !isDam) continue;
+                PartScan s = { 0, 0 };
+                RwFrameForAllObjects(c, PartScanCB, &s);
+                if (isOk && s.atomics > 0 && s.shown == 0) return false;   // intact model hidden: part damaged or gone
+                if (isDam && s.shown > 0) return false;                     // damaged model showing
+            }
+            // models that sit directly on the part's dummy (no _ok / _dam child frames): all of them hidden = part gone
+            PartScan own = { 0, 0 };
+            RwFrameForAllObjects(a, PartScanCB, &own);
+            if (own.atomics > 0 && own.shown == 0) return false;
+        }
+        return true;
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER) { return true; }
+}
+
+// Debug dump (ImVehFt.ini [LIGHTSLITE] debug=1): for the player's car, every few seconds, each light dummy with its chain of parts, the
+// damage status of those parts and the child frames of each part with how many atomics they carry and how many are rendered.
+static void DebugDump(const char* lightName, RwFrame* f, RwFrame* root, CDamageManager* dm, bool alive) {
+    char path[MAX_PATH];
+    if (!GetModuleFileNameA(nullptr, path, MAX_PATH)) return;
+    char* slash = strrchr(path, '\\');
+    if (!slash) return;
+    strcpy(slash + 1, "LightsLite.log");
+    FILE* fp = fopen(path, "a");
+    if (!fp) return;
+    fprintf(fp, "light %s -> %s\n", lightName, alive ? "alive" : "DEAD");
+    RwFrame* a = (RwFrame*)f->object.parent;
+    for (int i = 0; i < 16 && a && a != root; ++i, a = (RwFrame*)a->object.parent) {
+        char nm[48] = "?";
+        NameLower(a, nm, sizeof nm);
+        PartScan own = { 0, 0 };
+        RwFrameForAllObjects(a, PartScanCB, &own);
+        fprintf(fp, "  part %s (own atomics %d, rendered %d)", nm, own.atomics, own.shown);
+        if (dm) {
+            for (const PartMap& p : kParts)
+                if (strcmp(nm, p.name) == 0) fprintf(fp, " status=%d", p.panel ? PanelStatus(dm, p.idx, 0) : DoorStatus(dm, p.idx, 0));
+        }
+        fprintf(fp, "\n");
+        int guard = 0;
+        for (RwFrame* c = (RwFrame*)a->child; c && guard < 64; c = (RwFrame*)c->next, ++guard) {
+            char cn[48] = "?";
+            NameLower(c, cn, sizeof cn);
+            PartScan s = { 0, 0 };
+            RwFrameForAllObjects(c, PartScanCB, &s);
+            fprintf(fp, "    child %s (atomics %d, rendered %d)\n", cn, s.atomics, s.shown);
+        }
+    }
+    fclose(fp);
+}
+
 // Light position in the vehicle's space: ancestors' modelling matrices up to (not including) the root.
 static bool VehicleSpacePos(RwFrame* frame, RwFrame* root, CVector* out) {
     __try {
@@ -231,6 +382,53 @@ static const int kMaxLights = 48;
 static RwFrame* gRootFrame;
 static LightDef* gOut; static int gCount;
 
+// Vehicle-level dump (debug=1): damage status of every part with the part frame's position and rendered state, and the positions of
+// the stock headlight / taillight dummies, so a corona that stays on a damaged part can be matched to the part it belongs to.
+static RwFrame* FindFrameNamed(RwFrame* f, const char* name, int depth) {
+    for (int guard = 0; f && guard < 2048; f = (RwFrame*)f->next, ++guard) {
+        char nm[48];
+        if (NameLower(f, nm, sizeof nm) && strcmp(nm, name) == 0) return f;
+        if (f->child && depth < 12) { RwFrame* r = FindFrameNamed((RwFrame*)f->child, name, depth + 1); if (r) return r; }
+    }
+    return nullptr;
+}
+
+static void DebugDumpVehicle(CVehicle* v, RwFrame* root, CDamageManager* dm, uint8_t broken,
+    const CVector* hp, int hn, const CVector* tp, int tn) {
+    char path[MAX_PATH];
+    if (!GetModuleFileNameA(nullptr, path, MAX_PATH)) return;
+    char* slash = strrchr(path, '\\');
+    if (!slash) return;
+    strcpy(slash + 1, "LightsLite.log");
+    FILE* fp = fopen(path, "a");
+    if (!fp) return;
+    fprintf(fp, "=== model %d, light damage mask %d\n", (int)v->m_nModelIndex, (int)broken);
+    for (int i = 0; i < hn; ++i) fprintf(fp, "stock front lamp %d at (%.2f %.2f %.2f)\n", i, hp[i].x, hp[i].y, hp[i].z);
+    for (int i = 0; i < tn; ++i) fprintf(fp, "stock rear lamp %d at (%.2f %.2f %.2f)\n", i, tp[i].x, tp[i].y, tp[i].z);
+    for (const PartMap& pm : kParts) {
+        RwFrame* f = FindFrameNamed((RwFrame*)root->child, pm.name, 0);
+        fprintf(fp, "part %s status=%d", pm.name, dm ? (pm.panel ? PanelStatus(dm, pm.idx, 0) : DoorStatus(dm, pm.idx, 0)) : -1);
+        if (!f) { fprintf(fp, " (no frame)\n"); continue; }
+        CVector pos;
+        if (VehicleSpacePos(f, root, &pos)) fprintf(fp, " at (%.2f %.2f %.2f)", pos.x, pos.y, pos.z);
+        PartScan own = { 0, 0 };
+        RwFrameForAllObjects(f, PartScanCB, &own);
+        fprintf(fp, " own atomics %d rendered %d\n", own.atomics, own.shown);
+        int guard = 0;
+        for (RwFrame* c = (RwFrame*)f->child; c && guard < 64; c = (RwFrame*)c->next, ++guard) {
+            char cn[48] = "?";
+            NameLower(c, cn, sizeof cn);
+            PartScan sc = { 0, 0 };
+            RwFrameForAllObjects(c, PartScanCB, &sc);
+            fprintf(fp, "    child %s atomics %d rendered %d\n", cn, sc.atomics, sc.shown);
+        }
+    }
+    fclose(fp);
+}
+
+static CDamageManager* gWalkDamage;
+static bool gDumpNow = false;
+
 // Only frames that are linked under the clump root are visited, so extras that VehFuncs has removed never show up.
 static void Walk(RwFrame* f, int depth) {
     for (int guard = 0; f && gCount < kMaxLights && guard < 2048; f = (RwFrame*)f->next, ++guard) {
@@ -238,6 +436,8 @@ static void Walk(RwFrame* f, int depth) {
         LightDef L;
         if (NameLower(f, nm, sizeof nm) && ParseLight(nm, L) && IsEmptyFrame(f)) {
             L.frame = f;
+            L.alive = PartAlive(f, gRootFrame, gWalkDamage);
+            if (gDumpNow) DebugDump(nm, f, gRootFrame, gWalkDamage, L.alive);
             // brake, reverse and fog follow the dummy's rotation; indicators keep the fixed angle from their name (front/middle/rear)
             if (L.kind != K_TURN) VehicleSpaceFacing(f, gRootFrame, &L.faceR, &L.faceF);
             gOut[gCount++] = L;
@@ -246,8 +446,8 @@ static void Walk(RwFrame* f, int depth) {
     }
 }
 
-static int CollectLights(RwFrame* root, LightDef* out) {
-    gOut = out; gCount = 0; gRootFrame = root;
+static int CollectLights(CVehicle* v, RwFrame* root, LightDef* out) {
+    gOut = out; gCount = 0; gRootFrame = root; gWalkDamage = DamageOf(v);
     __try { Walk((RwFrame*)root->child, 0); }
     __except (EXCEPTION_EXECUTE_HANDLER) {}
     return gCount;
@@ -294,6 +494,16 @@ static bool GameFocused() {
     return pid == GetCurrentProcessId();
 }
 
+// Keys are ignored in the pause / main menu, while the game is paused and while player controls are disabled (cutscenes, scripted
+// sequences). A text box of another mod (SA-MP chat, a console) is not detected here.
+static bool InputAllowed() {
+    if (FrontEndMenuManager.m_bMenuActive) return false;
+    if (CTimer::m_UserPause || CTimer::m_CodePause) return false;
+    CPad* pad = CPad::GetPad(0);
+    if (pad && pad->DisablePlayerControls) return false;
+    return true;
+}
+
 static bool Pressed(int vk) {
     static bool prev[256];
     if (vk <= 0 || vk > 255) return false;
@@ -314,9 +524,10 @@ static void ProcessInput() {
             it = (now - it->second.lastSeen > 10000) ? gStates.erase(it) : std::next(it);
     }
 
+    // all keys are polled every frame so the edge state stays in sync even while input is blocked
     bool fog = Pressed(gKeyFog), tl = Pressed(gKeyTurnL), tr = Pressed(gKeyTurnR),
         hz = Pressed(gKeyHazard), t0 = Pressed(gKeyTurnOff), hl = Pressed(gKeyHeadlight);
-    if (!(fog || tl || tr || hz || t0 || hl) || !GameFocused()) return;
+    if (!(fog || tl || tr || hz || t0 || hl) || !GameFocused() || !InputAllowed()) return;
 
     CVehicle* pv = FindPlayerVehicle(-1, false);
     if (!pv || !pv->m_pDriver || !pv->m_pDriver->IsPlayer()) return;
@@ -333,6 +544,23 @@ static void ProcessInput() {
     if (hl)  s.highBeam = !s.highBeam;                       // high beam (only drawn while the headlights are on)
 }
 
+// ------------------------------------------------------------------ light damage
+// Bit mask of broken lamps (vehicle's own damage manager): 1 = front left, 2 = front right, 4 = rear left, 8 = rear right.
+// Used for the stock headlight / taillight lenses, their glows and their shadows, and (through DamageBit) for the IVF dummies:
+// fog follows the headlights, brake / reverse the taillights, indicators the lamp at their end of the car.
+// m_damageManager is not a member of CVehicle itself, only of CAutomobile (and its subclasses), so the vehicle is cast by its type.
+// Boats, trains and bikes are treated as undamaged.
+static uint8_t BrokenMask(CVehicle* v) {
+    CDamageManager* dm = DamageOf(v);   // null for bikes, boats and trains: no damage in SA
+    if (!dm) return 0;
+    uint8_t m = 0;
+    if (dm->GetLightStatus(LIGHT_FRONT_LEFT))  m |= 1;
+    if (dm->GetLightStatus(LIGHT_FRONT_RIGHT)) m |= 2;
+    if (dm->GetLightStatus(LIGHT_REAR_LEFT))   m |= 4;
+    if (dm->GetLightStatus(LIGHT_REAR_RIGHT))  m |= 8;
+    return m;
+}
+
 // ------------------------------------------------------------------ light materials (texture swap)
 // Same approach as the working plane-lights code: the lamp materials are collected once per model from the model's
 // template clump (the instances share them), and their texture is set to the lit one while the light is on and back
@@ -340,12 +568,12 @@ static void ProcessInput() {
 // and its colour is in the table below.
 //   lit texture: the car's own "<name>_on" in the same TXD (vehiclelights -> vehiclelights_on),
 //                else the global lit texture CVehicleModelInfo::ms_pLightsTexture (vehiclelights128 -> vehiclelightson128)
-struct MatDef { uint8_t r, g, b; Kind kind; uint8_t side; };
+struct MatDef { uint8_t r, g, b; Kind kind; uint8_t side; uint8_t pos; };   // pos: indicators 0 front, 1 middle, 2 rear
 static const MatDef kMats[] = {
     {   0, 255, 199, K_FOG,     S_R }, { 255, 174,   0, K_FOG,     S_L },
-    { 255,  58,   0, K_TURN,    S_R }, { 183, 255,   0, K_TURN,    S_L },   // indicator front
-    { 255,  57,   0, K_TURN,    S_R }, { 182, 255,   0, K_TURN,    S_L },   // indicator middle
-    { 255,  56,   0, K_TURN,    S_R }, { 181, 255,   0, K_TURN,    S_L },   // indicator rear
+    { 255,  58,   0, K_TURN,    S_R, 0 }, { 183, 255,   0, K_TURN,    S_L, 0 },   // indicator front
+    { 255,  57,   0, K_TURN,    S_R, 1 }, { 182, 255,   0, K_TURN,    S_L, 1 },   // indicator middle
+    { 255,  56,   0, K_TURN,    S_R, 2 }, { 181, 255,   0, K_TURN,    S_L, 2 },   // indicator rear
     { 255,  59,   0, K_BRAKE,   S_R }, { 184, 255,   0, K_BRAKE,   S_L },
     {   0, 255, 198, K_REVERSE, S_R }, { 255, 173,   0, K_REVERSE, S_L },
     // the regular SA headlight / taillight materials (IVF log: lit with lightsOn=1, same texture and surface changes)
@@ -353,10 +581,30 @@ static const MatDef kMats[] = {
     { 255,  60,   0, K_TLAMP,   S_R }, { 185, 255,   0, K_TLAMP,   S_L },
 };
 
-struct LState { bool brake, rev, fog; int turn; bool blinkOn; bool head; };
+struct LState { bool brake, rev, fog; int turn; bool blinkOn; bool head; uint8_t broken; };
 static LState gLS;
 
+// Which light-damage bit (see BrokenMask) takes a lamp out: the lamp on the same side and end of the car.
+//   fog lights follow the headlights; brake and reverse lights follow the taillights; front indicators follow the headlights,
+//   rear indicators the taillights; middle (side) indicators have no light-damage mapping.
+static uint8_t DamageBit(Kind kind, uint8_t side, uint8_t pos) {
+    const bool left = (side == S_L);
+    switch (kind) {
+    case K_FOG:
+    case K_HLAMP:   return left ? 1 : 2;
+    case K_BRAKE:
+    case K_REVERSE:
+    case K_TLAMP:   return left ? 4 : 8;
+    case K_TURN:
+        if (pos == 0) return left ? 1 : 2;
+        if (pos == 2) return left ? 4 : 8;
+        return 0;
+    default:        return 0;
+    }
+}
+
 static bool MatOn(const MatDef& d) {
+    if (gLS.broken & DamageBit(d.kind, d.side, d.pos)) return false;
     switch (d.kind) {
     case K_BRAKE:   return gLS.brake;
     case K_REVERSE: return gLS.rev;
@@ -381,6 +629,17 @@ struct ModelCache {
     std::vector<LampMat> mats;
 };
 static std::unordered_map<int, ModelCache> gCache;
+
+// The cache holds raw material / texture pointers of a model's template clump. It is dropped when the model's clump is gone or
+// replaced (streamed out / reloaded, even if the new clump lands on the same address), on game (re)load, and when touching a
+// cached pointer faults. Called once per frame from the process event.
+static void ValidateCache() {
+    for (auto it = gCache.begin(); it != gCache.end();) {
+        CBaseModelInfo* mi = CModelInfo::GetModelInfo(it->first);
+        const bool gone = !mi || !mi->m_pRwObject || reinterpret_cast<RpClump*>(mi->m_pRwObject) != it->second.templ;
+        it = gone ? gCache.erase(it) : std::next(it);
+    }
+}
 
 static RpMaterial* CollectMaterial(RpMaterial* m, void* data) {
     if (!m) return m;
@@ -412,19 +671,15 @@ static RpAtomic* CollectAtomic(RpAtomic* a, void* data) {
     return a;
 }
 
-static void UpdateMaterials(CVehicle* v) {
-    CBaseModelInfo* mi = CModelInfo::GetModelInfo(v->m_nModelIndex);
-    if (!mi || !mi->m_pRwObject) return;
-    ModelCache& c = gCache[v->m_nModelIndex];
-    RpClump* templ = reinterpret_cast<RpClump*>(mi->m_pRwObject);
-    if (c.templ != templ) {
-        c.templ = templ;
-        c.mats.clear();
-        RpClumpForAllAtomics(templ, CollectAtomic, &c.mats);
-    }
-    for (const LampMat& l : c.mats) {
-        if (!l.mat || !l.original) continue;
-        const bool on = MatOn(*l.def) && l.lit;
+static bool TryCollect(RpClump* templ, std::vector<LampMat>* out) {
+    __try { RpClumpForAllAtomics(templ, CollectAtomic, out); return true; }
+    __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+
+static bool TryApply(const LampMat& l, bool litWanted) {
+    __try {
+        if (!l.mat || !l.original) return true;
+        const bool on = litWanted && l.lit;
         RwTexture* want = on ? l.lit : l.original;
         if (RpMaterialGetTexture(l.mat) != want) RpMaterialSetTexture(l.mat, want);
         // From the IVF material log: a lit lamp gets ambient 16 / diffuse 0 (self-lit), an unlit one its original values.
@@ -432,6 +687,24 @@ static void UpdateMaterials(CVehicle* v) {
         const float diff = on ? 0.0f : l.origDiff;
         if (l.mat->surfaceProps.ambient != amb)  l.mat->surfaceProps.ambient = amb;
         if (l.mat->surfaceProps.diffuse != diff) l.mat->surfaceProps.diffuse = diff;
+        return true;
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+
+static void UpdateMaterials(CVehicle* v) {
+    const int model = v->m_nModelIndex;
+    CBaseModelInfo* mi = CModelInfo::GetModelInfo(model);
+    if (!mi || !mi->m_pRwObject) return;
+    ModelCache& c = gCache[model];
+    RpClump* templ = reinterpret_cast<RpClump*>(mi->m_pRwObject);
+    if (c.templ != templ) {
+        c.templ = templ;
+        c.mats.clear();
+        if (!TryCollect(templ, &c.mats)) { c.mats.clear(); return; }   // templ stays set: no retry until the clump changes
+    }
+    for (const LampMat& l : c.mats) {
+        if (!TryApply(l, MatOn(*l.def))) { gCache.erase(model); return; }   // stale pointers: rebuild next frame
     }
 }
 
@@ -489,7 +762,8 @@ static bool LightsOn(CVehicle* v) {
 
 // ------------------------------------------------------------------ shadows
 // IVF draws its shadows with CShadows::StoreShadowToBeRendered (0x707390), type 2, once per frame:
-//   taillight shadow: texture taillight.png, centre = rear dummy pair middle, moved back by ~1.40, front = fwd*1.35, side = right*1.4894,
+//   taillight shadow: texture taillight.png, centre = middle of the back, moved back by (front + 0.05) from the rearmost rear dummy,
+//                     front = fwd * 1.35 * k, side = right * 1.4894 * k, k = (2 * largest |x| of the rear dummies) / 1.4894,
 //                     intensity 1, colour (r,0,0) with r = 10 (lights off) / 14 (brake) / 50 (lights on) / 70 (lights on + brake), zDist 2
 //   headlight (high beam only here; the game already draws the normal one): headlight_l.png, centre = front dummy pair middle, moved
 //                     forward by 8.657 + 0.98 and up by 2.2, front = fwd*8.657, side = right*8.657, intensity 255, (60,60,60), zDist 6
@@ -575,6 +849,13 @@ static void CarShadow(CMatrix* m, RwTexture* tex, float lx, float ly, float lz, 
         intensity, r, g, b, zDist, false, 1.0f, nullptr, true);
 }
 
+// The game only keeps a small fixed number of stored shadows per frame, so a vehicle well behind the camera is not worth a slot.
+static bool ShadowWorthStoring(const CVector& cam, const CVector& pos) {
+    const CMatrix& cm = TheCamera.m_mCameraMatrix;     // up = camera forward
+    const float d = (pos.x - cam.x) * cm.up.x + (pos.y - cam.y) * cm.up.y + (pos.z - cam.z) * cm.up.z;
+    return d > -kShadowBehindMargin;
+}
+
 // ------------------------------------------------------------------ native headlight shadow (suppressed while the high beam is on)
 // The game CShadows::StoreCarLightShadow (0x70C750) is called from the headlight code of every vehicle. All of its call sites are
 // redirected here; the high-beam shadow replaces it for the cars in gHighVeh, so the two no longer stack on top of each other.
@@ -635,7 +916,10 @@ static void ProcessVehicle(CVehicle* v, bool shadowPass) {
     }
     const bool high = live && st && st->highBeam && headOn;
 
-    gLS = LState{ brake, rev, fog, turn, blinkOn, headOn };
+    // damage is per physical vehicle (a trailer has its own lamps), not the tractor's
+    const uint8_t broken = BrokenMask(v);
+
+    gLS = LState{ brake, rev, fog, turn, blinkOn, headOn, broken };
     if (!shadowPass) UpdateMaterials(v);            // every render, so lit lenses go dark again
 
     if (!live) return;
@@ -652,12 +936,22 @@ static void ProcessVehicle(CVehicle* v, bool shadowPass) {
     if (!root) return;
 
     LightDef defs[kMaxLights];
-    int n = CollectLights(root, defs);
+    gDumpNow = false;
+    if (gDebug && !shadowPass && playerDrv) {
+        static uint32_t lastDump = 0;
+        const uint32_t t = CTimer::m_snTimeInMilliseconds;
+        if (t - lastDump > 3000) { lastDump = t; gDumpNow = true; }
+    }
+    const bool dumpVehicle = gDumpNow;
+    int n = CollectLights(v, root, defs);
+    gDumpNow = false;
 
-    const bool shadowsNow = shadowPass, coronas = !shadowPass;
+    const bool coronas = !shadowPass;
+    const bool shadowsNow = shadowPass && ShadowWorthStoring(cam, m->pos);
+    const bool highShadow = high && (broken & 3) != 3;     // both front lamps broken: leave the game's own shadow alone
     if (shadowsNow) {
         LoadShadowTextures();
-        if (high && gHighCount < 16) gHighVeh[gHighCount++] = v;   // the native headlight shadow stays off for this car
+        if (highShadow && gHighCount < 16) gHighVeh[gHighCount++] = v;   // the native headlight shadow stays off for this car
     }
 
     // High beam: replaces the headlight glow with a bigger one (from the captures: radius ~ 1.43 * c instead of ~0.385 * c,
@@ -666,7 +960,8 @@ static void ProcessVehicle(CVehicle* v, bool shadowPass) {
     // when only one exists it is mirrored.
     if (high) {
         CVector hp[2]; int hn = GetLampPositions(v, false, hp);
-        for (int i = 0; i < hn && coronas; ++i) {
+        for (int i = 0; i < hn&& coronas; ++i) {
+            if (broken & (hp[i].x < 0.0f ? 1 : 2)) continue;      // that lamp is broken
             CVector w(m->pos.x + m->right.x * hp[i].x + m->up.x * hp[i].y + m->at.x * hp[i].z,
                 m->pos.y + m->right.y * hp[i].x + m->up.y * hp[i].y + m->at.y * hp[i].z,
                 m->pos.z + m->right.z * hp[i].x + m->up.z * hp[i].y + m->at.z * hp[i].z);
@@ -680,10 +975,49 @@ static void ProcessVehicle(CVehicle* v, bool shadowPass) {
                 (uint8_t)(170.0f * c), (uint8_t)(170.0f * c), (uint8_t)(158.0f * c), 128, hp[i], 1.43f * c, 270.0f,
                 CORONATYPE_HEADLIGHT, FLARETYPE_NONE, true, false, 0, c, false, 0.5f, 0, 15.0f, false, false);
         }
-        if (shadowsNow && hn > 0) {   // high-beam shadow, measured from the headlight dummies (middle of the pair)
-            const float cx = 0.5f * (hp[0].x + hp[1].x), cy = hp[0].y + 8.657f + 0.98f, cz = hp[0].z + 2.2f;
-            CarShadow(m, gTexHighL, cx, cy, cz, 0.0f, 8.657f, 8.657f, 0.0f, 255, 60, 60, 60, 6.0f);
+        if (shadowsNow && highShadow && hn > 0) {   // high-beam shadow, measured from the headlight dummies (middle of the pair)
+            // whole pair working: one shadow in the middle. One lamp broken: a single shadow (half the width) in front of the lamp
+            // that still works.
+            const float sz = 8.657f * kHighShadowScale;
+            float cx = 0.5f * (hp[0].x + hp[hn > 1 ? 1 : 0].x), side = sz;
+            if ((broken & 3) != 0) {
+                const bool leftBroken = (broken & 1) != 0;   // the working lamp is on the other side
+                float wx = hp[0].x;
+                for (int i = 1; i < hn; ++i) if (leftBroken ? hp[i].x > wx : hp[i].x < wx) wx = hp[i].x;
+                cx = wx; side = 0.5f * sz;
+            }
+            const float cy = hp[0].y + sz + 0.98f, cz = hp[0].z + 2.2f;
+            CarShadow(m, gTexHighL, cx, cy, cz, 0.0f, sz, side, 0.0f, 255, 60, 60, 60, 6.0f);
         }
+    }
+
+    // Rear dummy positions of the stock taillights (up to two pairs).
+    CVector tp[4]; uint32_t tid[4];
+    const int tn = GetTailPositions(v, tp, tid);
+    if (dumpVehicle) {
+        CVector dh[2]; const int dhn = GetLampPositions(v, false, dh);
+        DebugDumpVehicle(v, root, DamageOf(v), broken, dh, dhn, tp, tn);
+    }
+
+    // Tail shadow, for every vehicle that has rear dummies (cars, bikes, small vehicles; it does not need brake light dummies).
+    // Size comes from the dummies: side = 2 * the largest |x| of taillights / taillights2 (the shadow sits in the middle of the back),
+    // front and the offset behind the car are scaled from it with the capture's proportions.
+    if (shadowsNow && tn > 0 && (broken & 12) != 12 && (headOn || brake)) {
+        float ymin = tp[0].y, zsum = 0.0f, xmax = 0.0f;
+        for (int i = 0; i < tn; ++i) {
+            if (tp[i].y < ymin) ymin = tp[i].y;
+            zsum += tp[i].z;
+            const float ax = fabsf(tp[i].x);
+            if (ax > xmax) xmax = ax;
+        }
+        float side = 2.0f * xmax;
+        if (side < kTailShadowMin) side = kTailShadowMin;
+        const float front = kTailFrontRef * (side / kTailSideRef);
+        const float cy = ymin - (front + kTailBackGap);
+        const float cz = zsum / tn;
+        const bool lit = src->bLightsOn != 0;   // the capture follows the lights flag here, not the override
+        const uint8_t red = brake ? (lit ? 70 : 14) : (lit ? 50 : 10);
+        CarShadow(m, gTexTail, 0.0f, cy, cz, 0.0f, front, side, 0.0f, 1, red, 0, 0, 2.0f);
     }
 
     // Tail glow, only on cars that have brake light dummies. IVF replaces the game's tail glow (same ids v+8 / v+9, captures at
@@ -694,16 +1028,8 @@ static void ProcessVehicle(CVehicle* v, bool shadowPass) {
         bool hasBrake = false;
         for (int i = 0; i < n; ++i) if (defs[i].kind == K_BRAKE) { hasBrake = true; break; }
         if (hasBrake) {
-            CVector tp[4]; uint32_t tid[4]; int tn = GetTailPositions(v, tp, tid);
-            if (shadowsNow && tn > 0 && (headOn || brake)) {   // taillight shadow, measured from the rear dummies
-                float ymin = tp[0].y, zsum = 0.0f, xsum = 0.0f;
-                for (int i = 0; i < tn; ++i) { if (tp[i].y < ymin) ymin = tp[i].y; zsum += tp[i].z; xsum += tp[i].x; }
-                const float cx = xsum / tn, cy = ymin - 1.40f, cz = zsum / tn;
-                const bool lit = src->bLightsOn != 0;   // the capture follows the lights flag here, not the override
-                const uint8_t red = brake ? (lit ? 70 : 14) : (lit ? 50 : 10);
-                CarShadow(m, gTexTail, cx, cy, cz, 0.0f, 1.35f, 1.4894f, 0.0f, 1, red, 0, 0, 2.0f);
-            }
             for (int i = 0; i < tn && coronas; ++i) {
+                if (broken & (tp[i].x < 0.0f ? 4 : 8)) continue;   // that lamp is broken
                 CVector w(m->pos.x + m->right.x * tp[i].x + m->up.x * tp[i].y + m->at.x * tp[i].z,
                     m->pos.y + m->right.y * tp[i].x + m->up.y * tp[i].y + m->at.y * tp[i].z,
                     m->pos.z + m->right.z * tp[i].x + m->up.z * tp[i].y + m->at.z * tp[i].z);
@@ -732,6 +1058,8 @@ static void ProcessVehicle(CVehicle* v, bool shadowPass) {
         default:        break;
         }
         if (!on) continue;
+        if (!L.alive) continue;                                          // the body part carrying the dummy is gone
+        if (broken & DamageBit(L.kind, L.side, L.pos)) continue;         // that lamp is broken (corona and shadow)
 
         CVector pos;
         if (!VehicleSpacePos(L.frame, root, &pos)) continue;
@@ -780,16 +1108,35 @@ static void ProcessVehicle(CVehicle* v, bool shadowPass) {
 class LightsLite {
 public:
     LightsLite() {
-        Events::initGameEvent += [] { LoadIni(); HookNativeCarLightShadow(); };
+        Events::initGameEvent += [] {
+            LoadIni(); HookNativeCarLightShadow();
+            gCache.clear(); gStates.clear();
+            };
+        // loading a save / restarting: every vehicle and model clump is rebuilt, so cached pointers and states are void
+        Events::reInitGameEvent += [] {
+            gCache.clear(); gStates.clear(); gHighCount = 0;
+            };
         Events::gameProcessEvent += [] {
             ProcessInput();
+            ValidateCache();
             gHighCount = 0;
             auto* pool = CPools::ms_pVehiclePool;
-            if (pool) for (int i = 0; i < pool->m_nSize; ++i) {
-                CVehicle* v = pool->GetAt(i);
-                if (!v) continue;
-                if (State* ks = FindState(RootOf(v))) ks->lastSeen = CTimer::m_snTimeInMilliseconds;   // vehicles that still exist keep their state
-                ProcessVehicle(v, true);
+            if (pool) {
+                // Shadows are stored nearest vehicle first so the player's car always gets a slot before traffic does.
+                static std::vector<std::pair<float, CVehicle*>> order;
+                order.clear();
+                const CVector cam = TheCamera.GetPosition();
+                for (int i = 0; i < pool->m_nSize; ++i) {
+                    CVehicle* v = pool->GetAt(i);
+                    if (!v) continue;
+                    if (State* ks = FindState(RootOf(v))) ks->lastSeen = CTimer::m_snTimeInMilliseconds;   // vehicles that still exist keep their state
+                    if (!v->m_matrix) continue;
+                    const float dx = v->m_matrix->pos.x - cam.x, dy = v->m_matrix->pos.y - cam.y, dz = v->m_matrix->pos.z - cam.z;
+                    order.emplace_back(dx * dx + dy * dy + dz * dz, v);
+                }
+                std::sort(order.begin(), order.end(),
+                    [](const std::pair<float, CVehicle*>& a, const std::pair<float, CVehicle*>& b) { return a.first < b.first; });
+                for (auto& e : order) ProcessVehicle(e.second, true);
             }
             // states of vehicles that no longer exist are dropped
             for (auto it = gStates.begin(); it != gStates.end(); )
