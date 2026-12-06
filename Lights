@@ -76,6 +76,8 @@ static int gTurnDelay = 500;
 static bool gDebug = false;   // [LIGHTSLITE] debug=1 in ImVehFt.ini: writes LightsLite.log next to the exe
 static int gKeyFog = 74, gKeyTurnL = 90, gKeyTurnR = 67, gKeyHazard = 8, gKeyTurnOff = 88, gKeyHeadlight = 71;
 
+static bool gDisableBeam = true;
+
 static void LoadIni() {
     char path[MAX_PATH];
     if (!GetModuleFileNameA(nullptr, path, MAX_PATH)) return;
@@ -89,8 +91,22 @@ static void LoadIni() {
     gKeyHazard = GetPrivateProfileIntA("CONTROL", "key_turnl_2", gKeyHazard, path);
     gKeyTurnOff = GetPrivateProfileIntA("CONTROL", "key_turnl_0", gKeyTurnOff, path);
     gKeyHeadlight = GetPrivateProfileIntA("CONTROL", "key_headlight", gKeyHeadlight, path);
+    gDisableBeam = GetPrivateProfileIntA("MAIN", "disable_beam_shape", 1, path) != 0;
     if (gTurnDelay < 50) gTurnDelay = 50;
     gDebug = GetPrivateProfileIntA("LIGHTSLITE", "debug", 0, path) != 0;
+}
+
+// Disables the default SA 2D headlight beam (CVehicle::DoHeadLightBeam, 0x6E0E20,
+// thiscall, 3 stack args) by making it return immediately: ret 0Ch
+static void DisableNativeHeadLightBeam() {
+    BYTE* fn = (BYTE*)0x6E0E20;
+    DWORD oldProt;
+    if (!VirtualProtect(fn, 3, PAGE_EXECUTE_READWRITE, &oldProt)) return;
+    fn[0] = 0xC2;
+    fn[1] = 0x0C;
+    fn[2] = 0x00;
+    VirtualProtect(fn, 3, oldProt, &oldProt);
+    FlushInstructionCache(GetCurrentProcess(), fn, 3);
 }
 
 // ------------------------------------------------------------------ lights textures
@@ -1188,7 +1204,10 @@ class LightsLite {
 public:
     LightsLite() {
         Events::initGameEvent += [] {
-            LoadIni(); HookNativeCarLightShadow(); InstallHook();
+            LoadIni();
+            HookNativeCarLightShadow();
+            InstallHook();
+            if (gDisableBeam) DisableNativeHeadLightBeam();
             gCache.clear(); gStates.clear();
             };
         // loading a save / restarting: every vehicle and model clump is rebuilt, so cached pointers and states are void
