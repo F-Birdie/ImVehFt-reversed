@@ -40,6 +40,7 @@
 #include "CDamageManager.h" // light damage status
 #include "NodeName.h"   // GetFrameNodeName
 #include <wincodec.h>     // PNG loading for the shadow textures
+#include "CTxdStore.h"
 
 using namespace plugin;
 
@@ -90,6 +91,69 @@ static void LoadIni() {
     gKeyHeadlight = GetPrivateProfileIntA("CONTROL", "key_headlight", gKeyHeadlight, path);
     if (gTurnDelay < 50) gTurnDelay = 50;
     gDebug = GetPrivateProfileIntA("LIGHTSLITE", "debug", 0, path) != 0;
+}
+
+// ------------------------------------------------------------------ lights textures
+static RwTexture* FindInTxd(int model, const char* name) {
+    __try {
+        CBaseModelInfo* mi = CModelInfo::GetModelInfo(model);
+        if (!mi || !CTxdStore::ms_pTxdPool) return nullptr;
+        TxdDef* def = CTxdStore::ms_pTxdPool->GetAt(mi->m_nTxdIndex);
+        if (!def || !def->m_pRwDictionary) return nullptr;
+        return RwTexDictionaryFindNamedTexture(def->m_pRwDictionary, name);
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER) { return nullptr; }
+}
+
+static void RedirectGlobals(int model) {
+    static RwTexture* defOff = nullptr;
+    static RwTexture* defOn = nullptr;
+    if (!defOff) defOff = CVehicleModelInfo::ms_pLightsTexture;
+    if (!defOn)  defOn = CVehicleModelInfo::ms_pLightsOnTexture;
+
+    RwTexture* off = (model >= 0) ? FindInTxd(model, "vehiclelights") : nullptr;
+    RwTexture* on = (model >= 0) ? FindInTxd(model, "vehiclelights_on") : nullptr;
+
+    if (off && on) {
+        CVehicleModelInfo::ms_pLightsTexture = off;
+        CVehicleModelInfo::ms_pLightsOnTexture = on;
+    }
+    else {
+        CVehicleModelInfo::ms_pLightsTexture = defOff;
+        CVehicleModelInfo::ms_pLightsOnTexture = defOn;
+    }
+}
+
+typedef void(__cdecl* SetEditableFn)(RpClump*);
+static SetEditableFn OrigSetEditable = (SetEditableFn)0x4C8430;
+
+static void __cdecl HookSetEditable(RpClump* clump) {
+    CVehicle* v = nullptr;
+    auto* pool = CPools::ms_pVehiclePool;
+    if (pool) {
+        for (int i = 0; i < pool->m_nSize; ++i) {
+            CVehicle* cand = pool->GetAt(i);
+            if (cand && cand->m_pRwClump == clump) { v = cand; break; }
+        }
+    }
+    RedirectGlobals(v ? v->m_nModelIndex : -1);
+    OrigSetEditable(clump);
+    RedirectGlobals(-1);
+}
+
+static void InstallHook() {
+    for (uintptr_t a = 0x401000; a < 0x857000 - 5; ++a) {
+        __try {
+            if (*(uint8_t*)a != 0xE8) continue;
+            if ((uintptr_t)(a + 5 + *(int32_t*)(a + 1)) != 0x4C8430) continue;
+            DWORD old;
+            if (!VirtualProtect((void*)a, 5, PAGE_EXECUTE_READWRITE, &old)) continue;
+            *(int32_t*)(a + 1) = (int32_t)((uintptr_t)&HookSetEditable - (a + 5));
+            VirtualProtect((void*)a, 5, old, &old);
+            break;
+        }
+        __except (EXCEPTION_EXECUTE_HANDLER) {}
+    }
 }
 
 // ------------------------------------------------------------------ light definitions
@@ -569,6 +633,12 @@ static uint8_t BrokenMask(CVehicle* v) {
 // and its colour is in the table below.
 //   lit texture: the car's own "<name>_on" in the same TXD (vehiclelights -> vehiclelights_on),
 //                else the global lit texture CVehicleModelInfo::ms_pLightsTexture (vehiclelights128 -> vehiclelightson128)
+// ------------------------------------------------------------------ light materials (texture swap)
+// Same approach as the working plane-lights code: the lamp materials are collected once per model from the model's
+// template clump (the instances share them), and their texture is set to the lit one while the light is on and back
+// to the original while it is off. A material is a light material when its colour is in the table below.
+//   lit texture: CVehicleModelInfo::ms_pLightsOnTexture, which RedirectGlobals points at the car's own "vehiclelights_on"
+//                when the car has one, else the game's vehiclelightson128
 struct MatDef { uint8_t r, g, b; Kind kind; uint8_t side; uint8_t pos; };   // pos: indicators 0 front, 1 middle, 2 rear
 static const MatDef kMats[] = {
     {   0, 255, 199, K_FOG,     S_R }, { 255, 174,   0, K_FOG,     S_L },
@@ -623,7 +693,7 @@ struct LampMat {
     RwTexture* original;
     RwTexture* lit;
     const MatDef* def;
-    float       origAmb, origDiff;     // surface properties while unlit (IVF log: amb 0.4, diff 1.0)
+    float       origAmb, origDiff;
 };
 struct ModelCache {
     RpClump* templ = nullptr;
@@ -631,9 +701,6 @@ struct ModelCache {
 };
 static std::unordered_map<int, ModelCache> gCache;
 
-// The cache holds raw material / texture pointers of a model's template clump. It is dropped when the model's clump is gone or
-// replaced (streamed out / reloaded, even if the new clump lands on the same address), on game (re)load, and when touching a
-// cached pointer faults. Called once per frame from the process event.
 static void ValidateCache() {
     for (auto it = gCache.begin(); it != gCache.end();) {
         CBaseModelInfo* mi = CModelInfo::GetModelInfo(it->first);
@@ -646,19 +713,13 @@ static RpMaterial* CollectMaterial(RpMaterial* m, void* data) {
     if (!m) return m;
     RwTexture* tex = RpMaterialGetTexture(m);
     if (!tex) return m;
-    const char* tname = RwTextureGetName(tex);
-    if (!tname || _strnicmp(tname, "vehiclelights", 13) != 0) return m;
     const RwRGBA* c = RpMaterialGetColor(m);
     if (!c) return m;
     for (const MatDef& d : kMats) {
         if (c->red != d.r || c->green != d.g || c->blue != d.b) continue;
-        const bool is128 = _stricmp(tname, "vehiclelights128") == 0;
-        RwTexture* lit = nullptr;
-        if (tex->dict) lit = RwTexDictionaryFindNamedTexture(tex->dict, is128 ? "vehiclelightson128" : "vehiclelights_on");
-        if (!lit && is128) lit = CVehicleModelInfo::ms_pLightsTexture;
-        static_cast<std::vector<LampMat>*>(data)->push_back({ m, tex, lit, &d, m->surfaceProps.ambient, m->surfaceProps.diffuse });
-        // The marker colour only identifies the lamp. SA neutralises just its own four, so without IVF it would tint the
-        // texture in both states (dark lit lens, coloured unlit lens). Neutralise it once, permanently.
+        if (d.kind == K_HLAMP || d.kind == K_TLAMP) continue;
+        static_cast<std::vector<LampMat>*>(data)->push_back(
+            { m, tex, CVehicleModelInfo::ms_pLightsOnTexture, &d, m->surfaceProps.ambient, m->surfaceProps.diffuse });
         RwRGBA* mc = (RwRGBA*)c;
         mc->red = 255; mc->green = 255; mc->blue = 255;
         return m;
@@ -668,22 +729,24 @@ static RpMaterial* CollectMaterial(RpMaterial* m, void* data) {
 
 static RpAtomic* CollectAtomic(RpAtomic* a, void* data) {
     if (!a) return a;
-    if (RpGeometry* g = RpAtomicGetGeometry(a)) RpGeometryForAllMaterials(g, CollectMaterial, data);
+    if (RpGeometry* g = RpAtomicGetGeometry(a))
+        RpGeometryForAllMaterials(g, CollectMaterial, data);
     return a;
 }
 
-static bool TryCollect(RpClump* templ, std::vector<LampMat>* out) {
-    __try { RpClumpForAllAtomics(templ, CollectAtomic, out); return true; }
+static bool TryCollect(RpClump* clump, std::vector<LampMat>* out) {
+    __try { RpClumpForAllAtomics(clump, CollectAtomic, out); return true; }
     __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
 }
 
 static bool TryApply(const LampMat& l, bool litWanted) {
     __try {
         if (!l.mat || !l.original) return true;
-        const bool on = litWanted && l.lit;
-        RwTexture* want = on ? l.lit : l.original;
-        if (RpMaterialGetTexture(l.mat) != want) RpMaterialSetTexture(l.mat, want);
-        // From the IVF material log: a lit lamp gets ambient 16 / diffuse 0 (self-lit), an unlit one its original values.
+        RwTexture* lit = CVehicleModelInfo::ms_pLightsOnTexture;
+        const bool on = litWanted && lit;
+        RwTexture* want = on ? lit : l.original;
+        if (RpMaterialGetTexture(l.mat) != want)
+            RpMaterialSetTexture(l.mat, want);
         const float amb = on ? 16.0f : l.origAmb;
         const float diff = on ? 0.0f : l.origDiff;
         if (l.mat->surfaceProps.ambient != amb)  l.mat->surfaceProps.ambient = amb;
@@ -693,20 +756,29 @@ static bool TryApply(const LampMat& l, bool litWanted) {
     __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
 }
 
-static void UpdateMaterials(CVehicle* v) {
-    const int model = v->m_nModelIndex;
+static void EnsureCollected(int model) {
     CBaseModelInfo* mi = CModelInfo::GetModelInfo(model);
     if (!mi || !mi->m_pRwObject) return;
     ModelCache& c = gCache[model];
     RpClump* templ = reinterpret_cast<RpClump*>(mi->m_pRwObject);
-    if (c.templ != templ) {
-        c.templ = templ;
-        c.mats.clear();
-        if (!TryCollect(templ, &c.mats)) { c.mats.clear(); return; }   // templ stays set: no retry until the clump changes
+    if (c.templ == templ && !c.mats.empty()) return;
+    c.templ = templ;
+    c.mats.clear();
+    TryCollect(templ, &c.mats);
+}
+
+static void UpdateMaterials(CVehicle* v) {
+    if (!v) return;
+    auto it = gCache.find(v->m_nModelIndex);
+    if (it == gCache.end() || it->second.mats.empty()) return;
+    RedirectGlobals(v->m_nModelIndex);          // TryApply lights with ms_pLightsOnTexture: this car's own vehiclelights_on if it has one
+    for (const LampMat& l : it->second.mats) {
+        if (!TryApply(l, MatOn(*l.def))) {
+            gCache.erase(v->m_nModelIndex);
+            break;
+        }
     }
-    for (const LampMat& l : c.mats) {
-        if (!TryApply(l, MatOn(*l.def))) { gCache.erase(model); return; }   // stale pointers: rebuild next frame
-    }
+    RedirectGlobals(-1);
 }
 
 // ------------------------------------------------------------------ SA headlight / taillight positions
@@ -889,6 +961,8 @@ static void HookNativeCarLightShadow() {
 // false: from the render event (materials and coronas).
 static void ProcessVehicle(CVehicle* v, bool shadowPass) {
     if (!v || !v->m_pRwClump || !v->m_matrix) return;
+
+    if (shadowPass) EnsureCollected(v->m_nModelIndex);
 
     CVehicle* src = RootOf(v);                      // trailers use the tractor's state
     const bool driven = src->m_pDriver != nullptr;  // IVF needs a driver
@@ -1109,11 +1183,12 @@ static void ProcessVehicle(CVehicle* v, bool shadowPass) {
 }
 
 // ------------------------------------------------------------------ plugin
+// ------------------------------------------------------------------ plugin
 class LightsLite {
 public:
     LightsLite() {
         Events::initGameEvent += [] {
-            LoadIni(); HookNativeCarLightShadow();
+            LoadIni(); HookNativeCarLightShadow(); InstallHook();
             gCache.clear(); gStates.clear();
             };
         // loading a save / restarting: every vehicle and model clump is rebuilt, so cached pointers and states are void
