@@ -243,11 +243,8 @@ static bool ParseLight(const char* nm, LightDef& L) {
         char a = p[0], b = p[1];
         if ((a != 'l' && a != 'r') || (b != 'f' && b != 'm' && b != 'r')) return false;
         L.side = (a == 'l') ? S_L : S_R;
-        L.pos = (b == 'f') ? 0 : (b == 'm') ? 1 : 2;
-        // facing from the captures: front = 60 deg outward, middle = 135 deg (back, outward), rear = straight back
-        if (b == 'f') { L.faceF = 0.5f;     L.faceR = (a == 'l') ? -0.8660254f : 0.8660254f; }
-        else if (b == 'm') { L.faceF = -0.70711f; L.faceR = (a == 'l') ? -0.70711f : 0.70711f; }
-        else { L.faceF = -1.0f;    L.faceR = 0.0f; }
+        L.pos = (b == 'f') ? 0 : (b == 'm') ? 1 : 2;   // only used for the damage mapping, not for the angle
+        L.faceR = 0.0f; L.faceF = 1.0f;                 // straight forward at rotation 0; the dummy's rotation turns it (see Walk)
         rest = p + 2;
     }
     else {
@@ -539,8 +536,8 @@ static void Walk(RwFrame* f, int depth) {
             L.frame = f;
             L.alive = PartAlive(f, gRootFrame, gWalkDamage);
             if (gDumpNow) DebugDump(nm, f, gRootFrame, gWalkDamage, L.alive);
-            // brake, reverse and fog follow the dummy's rotation; indicators keep the fixed angle from their name (front/middle/rear)
-            if (L.kind != K_TURN) VehicleSpaceFacing(f, gRootFrame, &L.faceR, &L.faceF);
+            // the facing of every light (brake, reverse, fog, indicators) comes from the dummy's rotation
+            VehicleSpaceFacing(f, gRootFrame, &L.faceR, &L.faceF);
             gOut[gCount++] = L;
         }
         if (f->child && depth < 12) Walk((RwFrame*)f->child, depth + 1);
@@ -1202,8 +1199,8 @@ static void ProcessVehicle(CVehicle* v, bool shadowPass) {
             if (L.stype == 2) {          // point light: pointlight.png centred on the lamp
                 CarShadow(m, gTexPoint, pos.x, pos.y, pos.z, 0.0f, sz, sz * 1.1f, 0.0f, 1, sr, sg, sb, 2.0f);
             }
-            else {                     // directional: diagonal away from the car (inverse types go the other way), measured from the lamp
-                float dx = (pos.x < 0.0f ? -0.70711f : 0.70711f), dy = (pos.y < 0.0f ? -0.70711f : 0.70711f);
+            else {                     // directional: along the light's facing (from the dummy's rotation), inverse types the opposite way
+                float dx = L.faceR, dy = L.faceF;
                 if (L.stype == 1) { dx = -dx; dy = -dy; }
                 const float cx = pos.x + dx * sz, cy = pos.y + dy * sz;
                 CarShadow(m, gTexTail, cx, cy, pos.z, -dx * sz, -dy * sz, -dy * sz * 1.1f, dx * sz * 1.1f, 1, sr, sg, sb, 2.0f);
