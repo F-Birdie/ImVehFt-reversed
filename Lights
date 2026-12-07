@@ -65,12 +65,21 @@ static const float kTailBackGap = 0.05f;
 static const float kTailShadowMin = 0.6f;
 static const float kHighHalogenR = 150.0f, kHighHalogenG = 165.0f, kHighHalogenB = 205.0f;   // high-beam glow colour for halogen cars
 static const float kHighShadowScale = 0.93f;   // size of the high-beam shadow (1.0 = the IVF size)
+// Tail glow of cars WITHOUT IVF brake dummies (the game's own glow is replaced by this one)
+static const float kStockTailRadius = 0.30f;        // size with the lights on (and not braking), multiplied by c^2 (c = camera angle)
+static const float kStockTailBrakeRadius = 0.35f;   // size while braking
+static const uint8_t kStockTailRed = 120;           // red with the lights on (and not braking)
+static const uint8_t kStockTailBrakeRed = 230;      // red while braking
+static const float kBrakeRadiusMul = 1.3f;   // size of the brake light coronas, 1.0 = unchanged
+static const float kBrakeAlphaMul = 2.5f;    // brightness of the brake light coronas, 1.0 = unchanged (alpha is capped at 255)
 
 // One line to change if the corona sprite looks wrong (the capture only has a texture pointer, not its index).
 static void RegCorona(uint32_t id, CVehicle* v, uint8_t r, uint8_t g, uint8_t b, uint8_t a, CVector& pos, float radius) {
     CCoronas::RegisterCorona(id, v, r, g, b, a, pos, radius, kFarClip,
         CORONATYPE_HEADLIGHT, FLARETYPE_NONE, true, false, 0, 0.0f, false, 0.5f, 0, 50.0f, false, false);
 }
+static CVehicle* gTailOff[64];
+static int gTailOffCount = 0;
 
 static int gTurnDelay = 500;
 static bool gDebug = false;   // [LIGHTSLITE] debug=1 in ImVehFt.ini: writes LightsLite.log next to the exe
@@ -153,6 +162,17 @@ static void __cdecl HookSetEditable(RpClump* clump) {
         }
     }
     RedirectGlobals(v ? v->m_nModelIndex : -1);
+
+    if (v) {
+        for (int i = 0; i < gTailOffCount; ++i) {
+            if (gTailOff[i] == v) {
+                CVehicleModelInfo::ms_lightsOn[2] = 0;
+                CVehicleModelInfo::ms_lightsOn[3] = 0;
+                break;
+            }
+        }
+    }
+
     OrigSetEditable(clump);
     RedirectGlobals(-1);
 }
@@ -953,6 +973,7 @@ typedef void(__cdecl* StoreCarLightFn)(CVehicle*, int, RwTexture*, CVector*, flo
 static const StoreCarLightFn OrigStoreCarLight = (StoreCarLightFn)0x70C750;
 static CVehicle* gHighVeh[16]; static int gHighCount = 0;
 
+
 static void __cdecl HookStoreCarLight(CVehicle* v, int id, RwTexture* t, CVector* p, float fx, float fy, float sx, float sy,
     unsigned char r, unsigned char g, unsigned char b, float maxAngle) {
     for (int i = 0; i < gHighCount; ++i) if (gHighVeh[i] == v) return;
@@ -980,8 +1001,8 @@ static void ProcessVehicle(CVehicle* v, bool shadowPass) {
 
     if (shadowPass) EnsureCollected(v->m_nModelIndex);
 
-    CVehicle* src = RootOf(v);                      // trailers use the tractor's state
-    const bool driven = src->m_pDriver != nullptr;  // IVF needs a driver
+    CVehicle* src = RootOf(v);
+    const bool driven = src->m_pDriver != nullptr;
 
     State* st = FindState(src);
     const bool playerDrv = driven && src->m_pDriver->IsPlayer();
@@ -991,11 +1012,11 @@ static void ProcessVehicle(CVehicle* v, bool shadowPass) {
     bool brake = false, rev = false;
     if (driven) {
         brake = src->m_fBreakPedal > 0.0f;
-        rev = src->m_nCurrentGear == 0;           // lit until the gear leaves reverse
+        rev = src->m_nCurrentGear == 0;
         if (st && playerDrv) { st->brake = brake; st->rev = rev; st->head = LightsOn(src); st->active = true; }
     }
     else if (st && st->active) {
-        brake = st->brake; rev = st->rev;           // player got out: lights stay as they were
+        brake = st->brake; rev = st->rev;
     }
     const bool headOn = (!driven && st && st->active) ? st->head : LightsOn(src);
     const bool live = driven || (st && st->active);
@@ -1007,11 +1028,10 @@ static void ProcessVehicle(CVehicle* v, bool shadowPass) {
     }
     const bool high = live && st && st->highBeam && headOn;
 
-    // damage is per physical vehicle (a trailer has its own lamps), not the tractor's
     const uint8_t broken = BrokenMask(v);
 
     gLS = LState{ brake, rev, fog, turn, blinkOn, headOn, broken };
-    if (!shadowPass) UpdateMaterials(v);            // every render, so lit lenses go dark again
+    if (!shadowPass) UpdateMaterials(v);
 
     if (!live) return;
     CMatrix* m = v->m_matrix;
@@ -1037,12 +1057,20 @@ static void ProcessVehicle(CVehicle* v, bool shadowPass) {
     int n = CollectLights(v, root, defs);
     gDumpNow = false;
 
+    // mark vehicles that need stock rear materials suppressed
+    if (shadowPass && brake && !headOn && gTailOffCount < 64) {
+        bool hasBrake = false;
+        for (int i = 0; i < n; ++i) if (defs[i].kind == K_BRAKE) { hasBrake = true; break; }
+        if (hasBrake) gTailOff[gTailOffCount++] = v;
+    }
+
     const bool coronas = !shadowPass;
-    const bool shadowsNow = shadowPass && ShadowWorthStoring(cam, m->pos);
-    const bool highShadow = high && (broken & 3) != 3;     // both front lamps broken: leave the game's own shadow alone
+    const bool paused = FrontEndMenuManager.m_bMenuActive || CTimer::m_UserPause || CTimer::m_CodePause;
+    const bool shadowsNow = shadowPass && !paused && ShadowWorthStoring(cam, m->pos);
+    const bool highShadow = high && (broken & 3) != 3;
     if (shadowsNow) {
         LoadShadowTextures();
-        if (highShadow && gHighCount < 16) gHighVeh[gHighCount++] = v;   // the native headlight shadow stays off for this car
+        if (highShadow && gHighCount < 16) gHighVeh[gHighCount++] = v;
     }
 
     // High beam: replaces the headlight glow with a bigger one (from the captures: radius ~ 1.43 * c instead of ~0.385 * c,
@@ -1114,30 +1142,40 @@ static void ProcessVehicle(CVehicle* v, bool shadowPass) {
         CarShadow(m, gTexTail, 0.0f, cy, cz, 0.0f, front, side, 0.0f, 1, red, 0, 0, 2.0f);
     }
 
-    // Tail glow, only on cars that have brake light dummies. IVF replaces the game's tail glow (same ids v+8 / v+9, captures at
-    // +0x3337): colour (100,0,0) while the lights are on, alpha 120, far 270, fade speed 15, radius ~ 0.26 * c^2 (c = cosine
-    // between the car's backward direction and the camera). It never gets brighter from braking, and with the lights off it
-    // is black, so the game's own brighter glow under braking is overwritten and only the brake dummies light up.
+    // Tail glow. Cars with IVF brake dummies: IVF's fixed glow (same ids v+8 / v+9, captures at +0x3337): colour (100,0,0) while the
+    // lights are on, alpha 120, far 270, fade speed 15, radius ~ 0.26 * c^2 (c = cosine between the car's backward direction and the
+    // camera). It never gets brighter from braking, and with the lights off it is black, so only the brake dummies light up.
+    // Cars without brake dummies get a glow of their own with the kStockTail* values, replacing the game's. It is lit only where the
+    // game itself lights that lamp (the vehicle's own render flags), so it always matches the stock lens.
     {
         bool hasBrake = false;
         for (int i = 0; i < n; ++i) if (defs[i].kind == K_BRAKE) { hasBrake = true; break; }
-        if (hasBrake) {
-            for (int i = 0; i < tn && coronas; ++i) {
-                if (broken & (tp[i].x < 0.0f ? 4 : 8)) continue;   // that lamp is broken
-                CVector w(m->pos.x + m->right.x * tp[i].x + m->up.x * tp[i].y + m->at.x * tp[i].z,
-                    m->pos.y + m->right.y * tp[i].x + m->up.y * tp[i].y + m->at.y * tp[i].z,
-                    m->pos.z + m->right.z * tp[i].x + m->up.z * tp[i].y + m->at.z * tp[i].z);
-                float dx = cam.x - w.x, dy = cam.y - w.y, dz = cam.z - w.z;
-                float len = sqrtf(dx * dx + dy * dy + dz * dz);
-                if (len < 0.0001f) continue;
-                float c = -(dx * m->up.x + dy * m->up.y + dz * m->up.z) / len;
-                if (c <= 0.0f) continue;
-                if (c > 1.0f) c = 1.0f;
-                const uint8_t red = headOn ? 120 : 0;
-                CCoronas::RegisterCorona((uint32_t)(uintptr_t)v + tid[i], v,
-                    red, 0, 0, 160, tp[i], 0.30f * c * c, 270.0f,
-                    CORONATYPE_HEADLIGHT, FLARETYPE_NONE, true, false, 0, c, false, 0.5f, 0, 15.0f, false, false);
+        for (int i = 0; i < tn && coronas; ++i) {
+            if (broken & (tp[i].x < 0.0f ? 4 : 8)) continue;   // that lamp is broken
+            CVector w(m->pos.x + m->right.x * tp[i].x + m->up.x * tp[i].y + m->at.x * tp[i].z,
+                m->pos.y + m->right.y * tp[i].x + m->up.y * tp[i].y + m->at.y * tp[i].z,
+                m->pos.z + m->right.z * tp[i].x + m->up.z * tp[i].y + m->at.z * tp[i].z);
+            float dx = cam.x - w.x, dy = cam.y - w.y, dz = cam.z - w.z;
+            float len = sqrtf(dx * dx + dy * dy + dz * dz);
+            if (len < 0.0001f) continue;
+            float c = -(dx * m->up.x + dy * m->up.y + dz * m->up.z) / len;
+            if (c <= 0.0f) continue;
+            if (c > 1.0f) c = 1.0f;
+            uint8_t red; float radius;
+            if (hasBrake) {
+                red = headOn ? 120 : 0;
+                radius = 0.30f * c * c;
             }
+            else {
+                // the game's own verdict for this lamp: lit because the lights are on, or because it is braking
+                const bool gameLit = (tp[i].x < 0.0f) ? v->m_renderLights.m_bLeftRear : v->m_renderLights.m_bRightRear;
+                const bool braking = gameLit && (!headOn || brake);   // lights off + lit = the game is braking
+                red = !gameLit ? 0 : (braking ? kStockTailBrakeRed : kStockTailRed);
+                radius = (braking ? kStockTailBrakeRadius : kStockTailRadius) * c * c;
+            }
+            CCoronas::RegisterCorona((uint32_t)(uintptr_t)v + tid[i], v,
+                red, 0, 0, 160, tp[i], radius, 270.0f,
+                CORONATYPE_HEADLIGHT, FLARETYPE_NONE, true, false, 0, c, false, 0.5f, 0, 15.0f, false, false);
         }
     }
 
@@ -1193,8 +1231,14 @@ static void ProcessVehicle(CVehicle* v, bool shadowPass) {
         }
         if (alpha < 1.0f) continue;
 
+        float radius = L.radius;
+        if (L.kind == K_BRAKE) {                      // brake lights only
+            radius *= kBrakeRadiusMul;
+            alpha = (std::min)(255.0f, alpha * kBrakeAlphaMul);
+        }
+
         uint32_t id = (uint32_t)(uintptr_t)L.frame ^ 0x5A5A5A5Au;
-        if (coronas) RegCorona(id, v, L.r, L.g, L.b, (uint8_t)(alpha + 0.5f), pos, L.radius);
+        if (coronas) RegCorona(id, v, L.r, L.g, L.b, (uint8_t)(alpha + 0.5f), pos, radius);
     }
 }
 
@@ -1212,12 +1256,13 @@ public:
             };
         // loading a save / restarting: every vehicle and model clump is rebuilt, so cached pointers and states are void
         Events::reInitGameEvent += [] {
-            gCache.clear(); gStates.clear(); gHighCount = 0;
+            gCache.clear(); gStates.clear(); gHighCount = 0; gTailOffCount = 0;
             };
         Events::gameProcessEvent += [] {
             ProcessInput();
             ValidateCache();
             gHighCount = 0;
+            gTailOffCount = 0;
             auto* pool = CPools::ms_pVehiclePool;
             if (pool) {
                 // Shadows are stored nearest vehicle first so the player's car always gets a slot before traffic does.
