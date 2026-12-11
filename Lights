@@ -519,6 +519,7 @@ struct LightCache {
     RpClump* clump = nullptr;
     RwFrame* root = nullptr;
     int      model = -1;
+    int      ref = -1;          // the vehicle's pool reference: a new vehicle in the same slot gets a different one
     bool     valid = false;
     uint32_t seen = 0;
     std::vector<LightDef> defs;
@@ -537,11 +538,12 @@ static bool FrameUnder(RwFrame* f, RwFrame* root) {
 
 static const LightCache& LightsOf(CVehicle* v, RwFrame* root) {
     LightCache& c = gLightCache[v];
-    bool ok = c.valid && c.clump == v->m_pRwClump && c.root == root && c.model == v->m_nModelIndex;
+    const int ref = CPools::GetVehicleRef(v);
+    bool ok = c.valid && c.ref == ref && c.clump == v->m_pRwClump && c.root == root && c.model == v->m_nModelIndex;
     for (size_t i = 0; ok && i < c.defs.size(); ++i) ok = FrameUnder(c.defs[i].frame, root);
     if (!ok) {
         CollectLights(root, c.defs);
-        c.clump = v->m_pRwClump; c.root = root; c.model = v->m_nModelIndex; c.valid = true;
+        c.ref = ref; c.clump = v->m_pRwClump; c.root = root; c.model = v->m_nModelIndex; c.valid = true;
     }
     return c;
 }
@@ -782,6 +784,20 @@ static bool TryApply(const LampMat& l, bool litWanted) {
     __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
 }
 
+// The entry still describes its template when every material it holds is still the one this plugin neutralised (white). A template that
+// was freed and rebuilt, even at the same address, has fresh marker colours there, or other memory.
+static bool CacheMatsIntact(const ModelCache& c) {
+    __try {
+        for (const LampMat& l : c.mats) {
+            if (l.failed) continue;
+            const RwRGBA* col = RpMaterialGetColor(l.mat);
+            if (!col || col->red != 255 || col->green != 255 || col->blue != 255) return false;
+        }
+        return true;
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+
 // Collects a model's lamp materials once per template clump (ValidateCache drops the entry when the clump is gone or replaced, which
 // makes the next call collect the new one). A model without lamp materials is not walked again either.
 static void EnsureCollected(int model) {
@@ -789,7 +805,7 @@ static void EnsureCollected(int model) {
     if (!mi || !mi->m_pRwObject) return;
     ModelCache& c = gCache[model];
     RpClump* templ = reinterpret_cast<RpClump*>(mi->m_pRwObject);
-    if (c.collected && c.templ == templ) return;
+    if (c.collected && c.templ == templ && CacheMatsIntact(c)) return;
     c.templ = templ;
     c.mats.clear();
     TryCollect(templ, &c.mats);
@@ -1042,13 +1058,11 @@ static void ProcessVehicle(CVehicle* v, bool shadowPass) {
     const LightDef* defs = lc.defs.data();
     const int n = (int)lc.defs.size();
     CDamageManager* dmg = DamageOf(v);
+    bool hasBrake = false;
+    for (int i = 0; i < n; ++i) if (defs[i].kind == K_BRAKE) { hasBrake = true; break; }
 
     // mark vehicles that need stock rear materials suppressed
-    if (shadowPass && brake && !headOn && gTailOffCount < 64) {
-        bool hasBrake = false;
-        for (int i = 0; i < n; ++i) if (defs[i].kind == K_BRAKE) { hasBrake = true; break; }
-        if (hasBrake) gTailOff[gTailOffCount++] = v;
-    }
+    if (shadowPass && brake && !headOn && hasBrake && gTailOffCount < 64) gTailOff[gTailOffCount++] = v;
 
     const bool coronas = !shadowPass;
     const bool paused = FrontEndMenuManager.m_bMenuActive || CTimer::m_UserPause || CTimer::m_CodePause;
@@ -1130,8 +1144,6 @@ static void ProcessVehicle(CVehicle* v, bool shadowPass) {
     // Cars without brake dummies get a glow of their own with the kStockTail* values, replacing the game's. It is lit only where the
     // game itself lights that lamp (the vehicle's own render flags), so it always matches the stock lens.
     {
-        bool hasBrake = false;
-        for (int i = 0; i < n; ++i) if (defs[i].kind == K_BRAKE) { hasBrake = true; break; }
         for (int i = 0; i < tn && coronas; ++i) {
             if (broken & (tp[i].x < 0.0f ? 4 : 8)) continue;   // that lamp is broken
             CVector w(m->pos.x + m->right.x * tp[i].x + m->up.x * tp[i].y + m->at.x * tp[i].z,
@@ -1230,6 +1242,7 @@ static void ProcessVehicle(CVehicle* v, bool shadowPass) {
 
 // ------------------------------------------------------------------ plugin
 // ------------------------------------------------------------------ plugin
+// ------------------------------------------------------------------ plugin
 class LightsLite {
 public:
     LightsLite() {
@@ -1247,6 +1260,7 @@ public:
             gRedirectDepth = 0;
             };
         Events::gameProcessEvent += [] {
+            LoadShadowTextures();   // does nothing after the first call: the PNGs are decoded on the first game frame, not at the first shadow
             ProcessInput();
             ValidateCache();
             ++gFrameNo;
