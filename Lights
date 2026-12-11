@@ -102,7 +102,6 @@ static void LoadIni() {
     gKeyHeadlight = GetPrivateProfileIntA("CONTROL", "key_headlight", gKeyHeadlight, path);
     gDisableBeam = GetPrivateProfileIntA("MAIN", "disable_beam_shape", 1, path) != 0;
     if (gTurnDelay < 50) gTurnDelay = 50;
-    gDebug = GetPrivateProfileIntA("LIGHTSLITE", "debug", 0, path) != 0;
 }
 
 // Disables the default SA 2D headlight beam (CVehicle::DoHeadLightBeam, 0x6E0E20,
@@ -119,48 +118,95 @@ static void DisableNativeHeadLightBeam() {
 }
 
 // ------------------------------------------------------------------ lights textures
-static RwTexture* FindInTxd(int model, const char* name) {
+static RwTexDictionary* TxdDictOf(int model) {
     __try {
         CBaseModelInfo* mi = CModelInfo::GetModelInfo(model);
         if (!mi || !CTxdStore::ms_pTxdPool) return nullptr;
         TxdDef* def = CTxdStore::ms_pTxdPool->GetAt(mi->m_nTxdIndex);
-        if (!def || !def->m_pRwDictionary) return nullptr;
-        return RwTexDictionaryFindNamedTexture(def->m_pRwDictionary, name);
+        return def ? def->m_pRwDictionary : nullptr;
     }
     __except (EXCEPTION_EXECUTE_HANDLER) { return nullptr; }
 }
 
-static void RedirectGlobals(int model) {
-    static RwTexture* defOff = nullptr;
-    static RwTexture* defOn = nullptr;
-    if (!defOff) defOff = CVehicleModelInfo::ms_pLightsTexture;
-    if (!defOn)  defOn = CVehicleModelInfo::ms_pLightsOnTexture;
+static RwTexture* FindInDict(RwTexDictionary* dict, const char* name) {
+    __try { return RwTexDictionaryFindNamedTexture(dict, name); }
+    __except (EXCEPTION_EXECUTE_HANDLER) { return nullptr; }
+}
 
-    RwTexture* off = (model >= 0) ? FindInTxd(model, "vehiclelights") : nullptr;
-    RwTexture* on = (model >= 0) ? FindInTxd(model, "vehiclelights_on") : nullptr;
+// Per model: the car's own "vehiclelights" / "vehiclelights_on" pair (off / on null = its TXD has no such pair), found once and kept
+// together with the dictionary it came from. ValidateCache drops the entry when the model is unloaded.
+struct LightsTex { RwTexDictionary* dict; RwTexture* off; RwTexture* on; };
+static std::unordered_map<int, LightsTex> gLightsTexCache;
 
-    if (off && on) {
-        CVehicleModelInfo::ms_pLightsTexture = off;
-        CVehicleModelInfo::ms_pLightsOnTexture = on;
+// A cached pair is still good while both textures sit in that dictionary under their names.
+static bool LightsTexValid(const LightsTex& t) {
+    if (!t.off) return true;
+    __try {
+        return t.off->dict == t.dict && t.on->dict == t.dict &&
+            _stricmp(t.off->name, "vehiclelights") == 0 && _stricmp(t.on->name, "vehiclelights_on") == 0;
     }
-    else {
-        CVehicleModelInfo::ms_pLightsTexture = defOff;
-        CVehicleModelInfo::ms_pLightsOnTexture = defOn;
+    __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+
+// The game lights lenses with two globals (ms_pLightsTexture / ms_pLightsOnTexture). For the duration of a vehicle's setup or of our
+// material update they are pointed at that car's own "vehiclelights" / "vehiclelights_on" when its TXD has both. Whatever the globals
+// held when the redirect started is what gets written back afterwards (never a copy taken earlier), so a reloaded vehicle.txd or
+// another mod changing the globals cannot leave a stale pointer behind. Calls may nest: only the outermost one saves and restores.
+static RwTexture* gSavedLightsOff = nullptr;
+static RwTexture* gSavedLightsOn = nullptr;
+static int gRedirectDepth = 0;
+
+static void RedirectGlobals(int model) {
+    if (gRedirectDepth++ == 0) {
+        gSavedLightsOff = CVehicleModelInfo::ms_pLightsTexture;
+        gSavedLightsOn = CVehicleModelInfo::ms_pLightsOnTexture;
+    }
+    if (model < 0) return;
+
+    RwTexDictionary* dict = TxdDictOf(model);
+    if (!dict) return;
+    auto it = gLightsTexCache.find(model);
+    if (it == gLightsTexCache.end() || it->second.dict != dict || !LightsTexValid(it->second)) {
+        LightsTex t = { dict, FindInDict(dict, "vehiclelights"), FindInDict(dict, "vehiclelights_on") };
+        if (!(t.off && t.on)) t.off = t.on = nullptr;
+        it = gLightsTexCache.insert_or_assign(model, t).first;
+    }
+    if (it->second.off) {
+        CVehicleModelInfo::ms_pLightsTexture = it->second.off;
+        CVehicleModelInfo::ms_pLightsOnTexture = it->second.on;
+    }
+}
+
+static void RestoreGlobals() {
+    if (gRedirectDepth <= 0) return;
+    if (--gRedirectDepth == 0) {
+        CVehicleModelInfo::ms_pLightsTexture = gSavedLightsOff;
+        CVehicleModelInfo::ms_pLightsOnTexture = gSavedLightsOn;
     }
 }
 
 typedef void(__cdecl* SetEditableFn)(RpClump*);
 static SetEditableFn OrigSetEditable = (SetEditableFn)0x4C8430;
 
-static void __cdecl HookSetEditable(RpClump* clump) {
-    CVehicle* v = nullptr;
+static std::unordered_map<RpClump*, CVehicle*> gClumpOwner;   // refilled by every game process pass
+
+// The vehicle that owns a clump. A clump is found in the map the process pass built; one that is not in it (the vehicle was created
+// since) falls back to the scan of the pool.
+static CVehicle* OwnerOfClump(RpClump* clump) {
+    auto it = gClumpOwner.find(clump);
+    if (it != gClumpOwner.end() && it->second && it->second->m_pRwClump == clump) return it->second;
     auto* pool = CPools::ms_pVehiclePool;
     if (pool) {
         for (int i = 0; i < pool->m_nSize; ++i) {
             CVehicle* cand = pool->GetAt(i);
-            if (cand && cand->m_pRwClump == clump) { v = cand; break; }
+            if (cand && cand->m_pRwClump == clump) return cand;
         }
     }
+    return nullptr;
+}
+
+static void __cdecl HookSetEditable(RpClump* clump) {
+    CVehicle* v = OwnerOfClump(clump);
     RedirectGlobals(v ? v->m_nModelIndex : -1);
 
     if (v) {
@@ -174,7 +220,7 @@ static void __cdecl HookSetEditable(RpClump* clump) {
     }
 
     OrigSetEditable(clump);
-    RedirectGlobals(-1);
+    RestoreGlobals();
 }
 
 static void InstallHook() {
@@ -397,40 +443,6 @@ static bool PartAlive(RwFrame* frame, RwFrame* root, CDamageManager* dm) {
     __except (EXCEPTION_EXECUTE_HANDLER) { return true; }
 }
 
-// Debug dump (ImVehFt.ini [LIGHTSLITE] debug=1): for the player's car, every few seconds, each light dummy with its chain of parts, the
-// damage status of those parts and the child frames of each part with how many atomics they carry and how many are rendered.
-static void DebugDump(const char* lightName, RwFrame* f, RwFrame* root, CDamageManager* dm, bool alive) {
-    char path[MAX_PATH];
-    if (!GetModuleFileNameA(nullptr, path, MAX_PATH)) return;
-    char* slash = strrchr(path, '\\');
-    if (!slash) return;
-    strcpy(slash + 1, "LightsLite.log");
-    FILE* fp = fopen(path, "a");
-    if (!fp) return;
-    fprintf(fp, "light %s -> %s\n", lightName, alive ? "alive" : "DEAD");
-    RwFrame* a = (RwFrame*)f->object.parent;
-    for (int i = 0; i < 16 && a && a != root; ++i, a = (RwFrame*)a->object.parent) {
-        char nm[48] = "?";
-        NameLower(a, nm, sizeof nm);
-        PartScan own = { 0, 0 };
-        RwFrameForAllObjects(a, PartScanCB, &own);
-        fprintf(fp, "  part %s (own atomics %d, rendered %d)", nm, own.atomics, own.shown);
-        if (dm) {
-            for (const PartMap& p : kParts)
-                if (strcmp(nm, p.name) == 0) fprintf(fp, " status=%d", p.panel ? PanelStatus(dm, p.idx, 0) : DoorStatus(dm, p.idx, 0));
-        }
-        fprintf(fp, "\n");
-        int guard = 0;
-        for (RwFrame* c = (RwFrame*)a->child; c && guard < 64; c = (RwFrame*)c->next, ++guard) {
-            char cn[48] = "?";
-            NameLower(c, cn, sizeof cn);
-            PartScan s = { 0, 0 };
-            RwFrameForAllObjects(c, PartScanCB, &s);
-            fprintf(fp, "    child %s (atomics %d, rendered %d)\n", cn, s.atomics, s.shown);
-        }
-    }
-    fclose(fp);
-}
 
 // Light position in the vehicle's space: ancestors' modelling matrices up to (not including) the root.
 static bool VehicleSpacePos(RwFrame* frame, RwFrame* root, CVector* out) {
@@ -476,81 +488,63 @@ static bool VehicleSpaceFacing(RwFrame* frame, RwFrame* root, float* fr, float* 
     __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
 }
 
-static const int kMaxLights = 48;
-static RwFrame* gRootFrame;
-static LightDef* gOut; static int gCount;
-
-// Vehicle-level dump (debug=1): damage status of every part with the part frame's position and rendered state, and the positions of
-// the stock headlight / taillight dummies, so a corona that stays on a damaged part can be matched to the part it belongs to.
-static RwFrame* FindFrameNamed(RwFrame* f, const char* name, int depth) {
-    for (int guard = 0; f && guard < 2048; f = (RwFrame*)f->next, ++guard) {
-        char nm[48];
-        if (NameLower(f, nm, sizeof nm) && strcmp(nm, name) == 0) return f;
-        if (f->child && depth < 12) { RwFrame* r = FindFrameNamed((RwFrame*)f->child, name, depth + 1); if (r) return r; }
-    }
-    return nullptr;
-}
-
-static void DebugDumpVehicle(CVehicle* v, RwFrame* root, CDamageManager* dm, uint8_t broken,
-    const CVector* hp, int hn, const CVector* tp, int tn) {
-    char path[MAX_PATH];
-    if (!GetModuleFileNameA(nullptr, path, MAX_PATH)) return;
-    char* slash = strrchr(path, '\\');
-    if (!slash) return;
-    strcpy(slash + 1, "LightsLite.log");
-    FILE* fp = fopen(path, "a");
-    if (!fp) return;
-    fprintf(fp, "=== model %d, light damage mask %d\n", (int)v->m_nModelIndex, (int)broken);
-    for (int i = 0; i < hn; ++i) fprintf(fp, "stock front lamp %d at (%.2f %.2f %.2f)\n", i, hp[i].x, hp[i].y, hp[i].z);
-    for (int i = 0; i < tn; ++i) fprintf(fp, "stock rear lamp %d at (%.2f %.2f %.2f)\n", i, tp[i].x, tp[i].y, tp[i].z);
-    for (const PartMap& pm : kParts) {
-        RwFrame* f = FindFrameNamed((RwFrame*)root->child, pm.name, 0);
-        fprintf(fp, "part %s status=%d", pm.name, dm ? (pm.panel ? PanelStatus(dm, pm.idx, 0) : DoorStatus(dm, pm.idx, 0)) : -1);
-        if (!f) { fprintf(fp, " (no frame)\n"); continue; }
-        CVector pos;
-        if (VehicleSpacePos(f, root, &pos)) fprintf(fp, " at (%.2f %.2f %.2f)", pos.x, pos.y, pos.z);
-        PartScan own = { 0, 0 };
-        RwFrameForAllObjects(f, PartScanCB, &own);
-        fprintf(fp, " own atomics %d rendered %d\n", own.atomics, own.shown);
-        int guard = 0;
-        for (RwFrame* c = (RwFrame*)f->child; c && guard < 64; c = (RwFrame*)c->next, ++guard) {
-            char cn[48] = "?";
-            NameLower(c, cn, sizeof cn);
-            PartScan sc = { 0, 0 };
-            RwFrameForAllObjects(c, PartScanCB, &sc);
-            fprintf(fp, "    child %s atomics %d rendered %d\n", cn, sc.atomics, sc.shown);
-        }
-    }
-    fclose(fp);
-}
-
-static CDamageManager* gWalkDamage;
-static bool gDumpNow = false;
+static std::vector<LightDef>* gOut;
 
 // Only frames that are linked under the clump root are visited, so extras that VehFuncs has removed never show up.
+// Builds the light list only: whether the body part is still there (PartAlive) and the rotated facing are worked out when a light
+// is used (see ProcessVehicle), because doors move.
 static void Walk(RwFrame* f, int depth) {
-    for (int guard = 0; f && gCount < kMaxLights && guard < 2048; f = (RwFrame*)f->next, ++guard) {
+    for (int guard = 0; f && guard < 2048; f = (RwFrame*)f->next, ++guard) {
         char nm[48];
         LightDef L;
         if (NameLower(f, nm, sizeof nm) && ParseLight(nm, L) && IsEmptyFrame(f)) {
             L.frame = f;
-            L.alive = PartAlive(f, gRootFrame, gWalkDamage);
-            if (gDumpNow) DebugDump(nm, f, gRootFrame, gWalkDamage, L.alive);
-            // the facing of every light (brake, reverse, fog, indicators) comes from the dummy's rotation
-            VehicleSpaceFacing(f, gRootFrame, &L.faceR, &L.faceF);
-            gOut[gCount++] = L;
+            L.alive = true;
+            gOut->push_back(L);
         }
         if (f->child && depth < 12) Walk((RwFrame*)f->child, depth + 1);
     }
 }
 
-static int CollectLights(CVehicle* v, RwFrame* root, LightDef* out) {
-    gOut = out; gCount = 0; gRootFrame = root; gWalkDamage = DamageOf(v);
+static void CollectLights(RwFrame* root, std::vector<LightDef>& out) {
+    out.clear();
+    gOut = &out;
     __try { Walk((RwFrame*)root->child, 0); }
     __except (EXCEPTION_EXECUTE_HANDLER) {}
-    return gCount;
+}
+// Parsed lights per vehicle (frame pointers and parsed definitions, facing still the unrotated base). The entry is rebuilt when the
+// vehicle's clump, root frame or model differs, or when any cached light frame is no longer linked under the root (VehFuncs removing
+// extras). The game process pass drops the entries of vehicles that no longer exist.
+struct LightCache {
+    RpClump* clump = nullptr;
+    RwFrame* root = nullptr;
+    int      model = -1;
+    bool     valid = false;
+    uint32_t seen = 0;
+    std::vector<LightDef> defs;
+};
+static std::unordered_map<CVehicle*, LightCache> gLightCache;
+static uint32_t gFrameNo = 0;
+
+static bool FrameUnder(RwFrame* f, RwFrame* root) {
+    __try {
+        RwFrame* a = (RwFrame*)f->object.parent;
+        for (int i = 0; i < 64 && a && a != root; ++i, a = (RwFrame*)a->object.parent) {}
+        return a == root;
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
 }
 
+static const LightCache& LightsOf(CVehicle* v, RwFrame* root) {
+    LightCache& c = gLightCache[v];
+    bool ok = c.valid && c.clump == v->m_pRwClump && c.root == root && c.model == v->m_nModelIndex;
+    for (size_t i = 0; ok && i < c.defs.size(); ++i) ok = FrameUnder(c.defs[i].frame, root);
+    if (!ok) {
+        CollectLights(root, c.defs);
+        c.clump = v->m_pRwClump; c.root = root; c.model = v->m_nModelIndex; c.valid = true;
+    }
+    return c;
+}
 // ------------------------------------------------------------------ per-vehicle state (player's vehicle only)
 struct State {
     bool     fog = false;
@@ -662,13 +656,6 @@ static uint8_t BrokenMask(CVehicle* v) {
 // ------------------------------------------------------------------ light materials (texture swap)
 // Same approach as the working plane-lights code: the lamp materials are collected once per model from the model's
 // template clump (the instances share them), and their texture is set to the lit one while the light is on and back
-// to the original while it is off. A material is a light material when its texture name starts with "vehiclelights"
-// and its colour is in the table below.
-//   lit texture: the car's own "<name>_on" in the same TXD (vehiclelights -> vehiclelights_on),
-//                else the global lit texture CVehicleModelInfo::ms_pLightsTexture (vehiclelights128 -> vehiclelightson128)
-// ------------------------------------------------------------------ light materials (texture swap)
-// Same approach as the working plane-lights code: the lamp materials are collected once per model from the model's
-// template clump (the instances share them), and their texture is set to the lit one while the light is on and back
 // to the original while it is off. A material is a light material when its colour is in the table below.
 //   lit texture: CVehicleModelInfo::ms_pLightsOnTexture, which RedirectGlobals points at the car's own "vehiclelights_on"
 //                when the car has one, else the game's vehiclelightson128
@@ -727,9 +714,11 @@ struct LampMat {
     RwTexture* lit;
     const MatDef* def;
     float       origAmb, origDiff;
+    bool        failed;      // touching this material faulted once: it is skipped from then on (the entry is never re-collected)
 };
 struct ModelCache {
     RpClump* templ = nullptr;
+    bool collected = false;  // this template has been collected; the marker colours are neutralised afterwards, so it is done once
     std::vector<LampMat> mats;
 };
 static std::unordered_map<int, ModelCache> gCache;
@@ -739,6 +728,10 @@ static void ValidateCache() {
         CBaseModelInfo* mi = CModelInfo::GetModelInfo(it->first);
         const bool gone = !mi || !mi->m_pRwObject || reinterpret_cast<RpClump*>(mi->m_pRwObject) != it->second.templ;
         it = gone ? gCache.erase(it) : std::next(it);
+    }
+    for (auto it = gLightsTexCache.begin(); it != gLightsTexCache.end();) {
+        CBaseModelInfo* mi = CModelInfo::GetModelInfo(it->first);
+        it = (!mi || !mi->m_pRwObject) ? gLightsTexCache.erase(it) : std::next(it);   // model unloaded: its TXD may go with it
     }
 }
 
@@ -752,7 +745,7 @@ static RpMaterial* CollectMaterial(RpMaterial* m, void* data) {
         if (c->red != d.r || c->green != d.g || c->blue != d.b) continue;
         if (d.kind == K_HLAMP || d.kind == K_TLAMP) continue;
         static_cast<std::vector<LampMat>*>(data)->push_back(
-            { m, tex, CVehicleModelInfo::ms_pLightsOnTexture, &d, m->surfaceProps.ambient, m->surfaceProps.diffuse });
+            { m, tex, CVehicleModelInfo::ms_pLightsOnTexture, &d, m->surfaceProps.ambient, m->surfaceProps.diffuse, false });
         RwRGBA* mc = (RwRGBA*)c;
         mc->red = 255; mc->green = 255; mc->blue = 255;
         return m;
@@ -789,15 +782,18 @@ static bool TryApply(const LampMat& l, bool litWanted) {
     __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
 }
 
+// Collects a model's lamp materials once per template clump (ValidateCache drops the entry when the clump is gone or replaced, which
+// makes the next call collect the new one). A model without lamp materials is not walked again either.
 static void EnsureCollected(int model) {
     CBaseModelInfo* mi = CModelInfo::GetModelInfo(model);
     if (!mi || !mi->m_pRwObject) return;
     ModelCache& c = gCache[model];
     RpClump* templ = reinterpret_cast<RpClump*>(mi->m_pRwObject);
-    if (c.templ == templ && !c.mats.empty()) return;
+    if (c.collected && c.templ == templ) return;
     c.templ = templ;
     c.mats.clear();
     TryCollect(templ, &c.mats);
+    c.collected = true;
 }
 
 static void UpdateMaterials(CVehicle* v) {
@@ -805,13 +801,12 @@ static void UpdateMaterials(CVehicle* v) {
     auto it = gCache.find(v->m_nModelIndex);
     if (it == gCache.end() || it->second.mats.empty()) return;
     RedirectGlobals(v->m_nModelIndex);          // TryApply lights with ms_pLightsOnTexture: this car's own vehiclelights_on if it has one
-    for (const LampMat& l : it->second.mats) {
-        if (!TryApply(l, MatOn(*l.def))) {
-            gCache.erase(v->m_nModelIndex);
-            break;
-        }
+    for (LampMat& l : it->second.mats) {
+        if (l.failed) continue;
+        // a fault here means that one material pointer is stale: skip it from now on, but keep the rest of the entry working
+        if (!TryApply(l, MatOn(*l.def))) l.failed = true;
     }
-    RedirectGlobals(-1);
+    RestoreGlobals();
 }
 
 // ------------------------------------------------------------------ SA headlight / taillight positions
@@ -1043,16 +1038,10 @@ static void ProcessVehicle(CVehicle* v, bool shadowPass) {
     RwFrame* root = (RwFrame*)((RwObject*)(uintptr_t)clump)->parent;
     if (!root) return;
 
-    LightDef defs[kMaxLights];
-    gDumpNow = false;
-    if (gDebug && !shadowPass && playerDrv) {
-        static uint32_t lastDump = 0;
-        const uint32_t t = CTimer::m_snTimeInMilliseconds;
-        if (t - lastDump > 3000) { lastDump = t; gDumpNow = true; }
-    }
-    const bool dumpVehicle = gDumpNow;
-    int n = CollectLights(v, root, defs);
-    gDumpNow = false;
+    const LightCache& lc = LightsOf(v, root);
+    const LightDef* defs = lc.defs.data();
+    const int n = (int)lc.defs.size();
+    CDamageManager* dmg = DamageOf(v);
 
     // mark vehicles that need stock rear materials suppressed
     if (shadowPass && brake && !headOn && gTailOffCount < 64) {
@@ -1113,10 +1102,6 @@ static void ProcessVehicle(CVehicle* v, bool shadowPass) {
     // Rear dummy positions of the stock taillights (up to two pairs).
     CVector tp[4]; uint32_t tid[4];
     const int tn = GetTailPositions(v, tp, tid);
-    if (dumpVehicle) {
-        CVector dh[2]; const int dhn = GetLampPositions(v, false, dh);
-        DebugDumpVehicle(v, root, DamageOf(v), broken, dh, dhn, tp, tn);
-    }
 
     // Tail shadow, for every vehicle that has rear dummies (cars, bikes, small vehicles; it does not need brake light dummies).
     // Size comes from the dummies: side = 2 * the largest |x| of taillights / taillights2 (the shadow sits in the middle of the back),
@@ -1187,11 +1172,15 @@ static void ProcessVehicle(CVehicle* v, bool shadowPass) {
         default:        break;
         }
         if (!on) continue;
-        if (!L.alive) continue;                                          // the body part carrying the dummy is gone
+        if (!PartAlive(L.frame, root, dmg)) continue;                    // the body part carrying the dummy is gone
         if (broken & DamageBit(L.kind, L.side, L.pos)) continue;         // that lamp is broken (corona and shadow)
 
         CVector pos;
         if (!VehicleSpacePos(L.frame, root, &pos)) continue;
+
+        // the facing: the base direction turned by the dummy's rotation and its parents' (they move with doors)
+        float fR = L.faceR, fF = L.faceF;
+        VehicleSpaceFacing(L.frame, root, &fR, &fF);
 
         if (shadowsNow && L.ssize > 0) {   // _prm shadow: type T (texture / direction), size S, colour = light colour / 4 (as in the capture)
             const float sz = L.ssize * 0.1f;
@@ -1200,7 +1189,7 @@ static void ProcessVehicle(CVehicle* v, bool shadowPass) {
                 CarShadow(m, gTexPoint, pos.x, pos.y, pos.z, 0.0f, sz, sz * 1.1f, 0.0f, 1, sr, sg, sb, 2.0f);
             }
             else {                     // directional: along the light's facing (from the dummy's rotation), inverse types the opposite way
-                float dx = L.faceR, dy = L.faceF;
+                float dx = fR, dy = fF;
                 if (L.stype == 1) { dx = -dx; dy = -dy; }
                 const float cx = pos.x + dx * sz, cy = pos.y + dy * sz;
                 CarShadow(m, gTexTail, cx, cy, pos.z, -dx * sz, -dy * sz, -dy * sz * 1.1f, dx * sz * 1.1f, 1, sr, sg, sb, 2.0f);
@@ -1217,9 +1206,9 @@ static void ProcessVehicle(CVehicle* v, bool shadowPass) {
             float len = sqrtf(dx * dx + dy * dy + dz * dz);
             if (len < 0.0001f) continue;
             // up = vehicle forward in SA matrices
-            float fx = m->right.x * L.faceR + m->up.x * L.faceF;
-            float fy = m->right.y * L.faceR + m->up.y * L.faceF;
-            float fz = m->right.z * L.faceR + m->up.z * L.faceF;
+            float fx = m->right.x * fR + m->up.x * fF;
+            float fy = m->right.y * fR + m->up.y * fF;
+            float fz = m->right.z * fR + m->up.z * fF;
             float c = (dx * fx + dy * fy + dz * fz) / len;
             float k = 2.0f * c;
             if (k <= 0.0f) continue;
@@ -1249,34 +1238,51 @@ public:
             HookNativeCarLightShadow();
             InstallHook();
             if (gDisableBeam) DisableNativeHeadLightBeam();
-            gCache.clear(); gStates.clear();
+            gCache.clear(); gStates.clear(); gLightsTexCache.clear(); gLightCache.clear();
             };
         // loading a save / restarting: every vehicle and model clump is rebuilt, so cached pointers and states are void
         Events::reInitGameEvent += [] {
             gCache.clear(); gStates.clear(); gHighCount = 0; gTailOffCount = 0;
+            gLightsTexCache.clear(); gLightCache.clear(); gClumpOwner.clear();
+            gRedirectDepth = 0;
             };
         Events::gameProcessEvent += [] {
             ProcessInput();
             ValidateCache();
+            ++gFrameNo;
             gHighCount = 0;
             gTailOffCount = 0;
             auto* pool = CPools::ms_pVehiclePool;
             if (pool) {
                 // Shadows are stored nearest vehicle first so the player's car always gets a slot before traffic does.
+                // Vehicles beyond the far clip store nothing: they are left out of the sort and only get their lamp materials collected.
                 static std::vector<std::pair<float, CVehicle*>> order;
                 order.clear();
+                gClumpOwner.clear();
                 const CVector cam = TheCamera.GetPosition();
+                const float farSq = kFarClip * kFarClip;
                 for (int i = 0; i < pool->m_nSize; ++i) {
                     CVehicle* v = pool->GetAt(i);
                     if (!v) continue;
                     if (State* ks = FindState(RootOf(v))) ks->lastSeen = CTimer::m_snTimeInMilliseconds;   // vehicles that still exist keep their state
+                    if (v->m_pRwClump) gClumpOwner[v->m_pRwClump] = v;
+                    auto lc = gLightCache.find(v);
+                    if (lc != gLightCache.end()) lc->second.seen = gFrameNo;
                     if (!v->m_matrix) continue;
                     const float dx = v->m_matrix->pos.x - cam.x, dy = v->m_matrix->pos.y - cam.y, dz = v->m_matrix->pos.z - cam.z;
-                    order.emplace_back(dx * dx + dy * dy + dz * dz, v);
+                    const float d2 = dx * dx + dy * dy + dz * dz;
+                    if (d2 > farSq) {
+                        if (v->m_pRwClump) EnsureCollected(v->m_nModelIndex);
+                        continue;
+                    }
+                    order.emplace_back(d2, v);
                 }
                 std::sort(order.begin(), order.end(),
                     [](const std::pair<float, CVehicle*>& a, const std::pair<float, CVehicle*>& b) { return a.first < b.first; });
                 for (auto& e : order) ProcessVehicle(e.second, true);
+                // light lists of vehicles that no longer exist are dropped
+                for (auto it = gLightCache.begin(); it != gLightCache.end(); )
+                    it = (it->second.seen != gFrameNo) ? gLightCache.erase(it) : std::next(it);
             }
             // states of vehicles that no longer exist are dropped
             for (auto it = gStates.begin(); it != gStates.end(); )
