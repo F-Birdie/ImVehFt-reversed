@@ -1250,7 +1250,89 @@ static void ProcessVehicle(CVehicle* v, bool shadowPass) {
         if (coronas) RegCorona(id, v, L.r, L.g, L.b, (uint8_t)(alpha + 0.5f), pos, radius);
     }
 }
+// ------------------------------------------------------------------ trailers
+// The game works out a trailer's lights from the trailer's own state (no driver, no brake pedal, its own lights flag, engine off when
+// parked), so its stock lamps ignore the tractor. While the frame is rendered the trailer is therefore put into the tractor's driven
+// state (driver, class, lights flags, brake pedal, handbrake, engine); the real state is put back before the next game update.
+// The lights controls (fog, indicators ...) stay on the tractor: the dummy lights of the trailer already follow it (see RootOf).
+struct TrailerSaved {
+    CVehicle* veh = nullptr;
+    CPed* driver = nullptr;
+    eVehicleType  vehClass = VEHICLE_AUTOMOBILE;
+    eVehicleType  vehSubClass = VEHICLE_AUTOMOBILE;
+    bool          lightsOn = false;
+    bool          handbrake = false;
+    bool          engineOn = false;
+    unsigned char overrideLights = 0;
+    float         brakePedal = 0.0f;
+};
+static std::vector<TrailerSaved> gTrailerSaved;
 
+static void RestoreTrailers() {
+    auto* pool = CPools::ms_pVehiclePool;
+    if (!pool) return;
+    for (int i = 0; i < (int)gTrailerSaved.size() && i < pool->m_nSize; ++i) {
+        TrailerSaved& s = gTrailerSaved[i];
+        if (!s.veh) continue;
+        if (pool->GetAt(i) == s.veh) {
+            s.veh->m_pDriver = s.driver;
+            s.veh->m_nVehicleClass = s.vehClass;
+            s.veh->m_nVehicleSubClass = s.vehSubClass;
+            s.veh->bLightsOn = s.lightsOn;
+            s.veh->m_nOverrideLights = s.overrideLights;
+            s.veh->m_fBreakPedal = s.brakePedal;
+            s.veh->bIsHandbrakeOn = s.handbrake;
+            s.veh->bEngineOn = s.engineOn;
+        }
+        s.veh = nullptr;
+    }
+}
+
+static void ApplyTrailers() {
+    auto* pool = CPools::ms_pVehiclePool;
+    if (!pool) return;
+    const int n = pool->m_nSize;
+    if ((int)gTrailerSaved.size() < n) gTrailerSaved.resize(n);
+    for (int i = 0; i < n; ++i) {
+        CVehicle* v = pool->GetAt(i);
+        if (!v || !v->m_pTractor) continue;
+        CVehicle* root = RootOf(v);
+        if (!root->m_pDriver) continue;
+
+        TrailerSaved& s = gTrailerSaved[i];
+        s.veh = v;
+        s.driver = v->m_pDriver;
+        s.vehClass = v->m_nVehicleClass;
+        s.vehSubClass = v->m_nVehicleSubClass;
+        s.lightsOn = v->bLightsOn;
+        s.overrideLights = v->m_nOverrideLights;
+        s.brakePedal = v->m_fBreakPedal;
+        s.handbrake = v->bIsHandbrakeOn;
+        s.engineOn = v->bEngineOn;
+
+        v->m_pDriver = root->m_pDriver;
+        v->m_nVehicleClass = root->m_nVehicleClass;
+        v->m_nVehicleSubClass = root->m_nVehicleSubClass;
+        v->bLightsOn = root->bLightsOn;
+        v->m_nOverrideLights = root->m_nOverrideLights;
+        v->m_fBreakPedal = root->m_fBreakPedal;
+        v->bIsHandbrakeOn = root->bIsHandbrakeOn;
+        v->bEngineOn = root->bEngineOn;
+    }
+}
+
+// A model without headlight dummies (a trailer) still gets the game's headlight corona, drawn at the vehicle's origin. The game
+// registers those with the ids v+0..v+7 (two corona types, main + secondary, left + right); registering the same ids with alpha 0
+// after it switches them off.
+static void HideOriginHeadlights(CVehicle* v) {
+    if (!v->m_renderLights.m_bLeftFront && !v->m_renderLights.m_bRightFront) return;
+    CVector hp[2];
+    if (GetLampPositions(v, false, hp) > 0) return;
+    CVector origin(0.0f, 0.0f, 0.0f);
+    for (uint32_t k = 0; k < 8; ++k)
+        CCoronas::RegisterCorona((uint32_t)(uintptr_t)v + k, v, 0, 0, 0, 0, origin, 0.0f, kFarClip,
+            CORONATYPE_HEADLIGHT, FLARETYPE_NONE, true, false, 0, 0.0f, false, 0.5f, 0, 15.0f, false, false);
+}
 // ------------------------------------------------------------------ plugin
 
 class LightsLite {
@@ -1262,13 +1344,16 @@ public:
             InstallHook();
             if (gDisableBeam) DisableNativeHeadLightBeam();
             gCache.clear(); gStates.clear(); gLightCache.clear();
+            gTrailerSaved.clear();   // trailer
             };
         // loading a save / restarting: every vehicle and model clump is rebuilt, so cached pointers and states are void
         Events::reInitGameEvent += [] {
             gCache.clear(); gStates.clear(); gHighCount = 0; gTailOffCount = 0;
             gLightCache.clear(); gClumpOwner.clear();
             gRedirectDepth = 0;
+            gTrailerSaved.clear();   // trailer
             };
+        Events::gameProcessEvent.before += RestoreTrailers;   // trailer: the real state is back for the game update (audio, physics)
         Events::gameProcessEvent += [] {
             LoadShadowTextures();   // does nothing after the first call: the PNGs are decoded on the first game frame, not at the first shadow
             ProcessInput();
@@ -1312,6 +1397,7 @@ public:
             for (auto it = gStates.begin(); it != gStates.end(); )
                 it = (CTimer::m_snTimeInMilliseconds - it->second.lastSeen > 5000) ? gStates.erase(it) : std::next(it);
             };
-        Events::vehicleRenderEvent += [](CVehicle* v) { ProcessVehicle(v, false); };
+        Events::gameProcessEvent.after += ApplyTrailers;   // trailer: the tractor's state is put on the trailer for rendering
+        Events::vehicleRenderEvent += [](CVehicle* v) { ProcessVehicle(v, false); HideOriginHeadlights(v); };   // trailer: HideOriginHeadlights
     }
 } gLightsLite;
