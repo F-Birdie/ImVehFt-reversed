@@ -133,25 +133,11 @@ static RwTexture* FindInDict(RwTexDictionary* dict, const char* name) {
     __except (EXCEPTION_EXECUTE_HANDLER) { return nullptr; }
 }
 
-// Per model: the car's own "vehiclelights" / "vehiclelights_on" pair (off / on null = its TXD has no such pair), found once and kept
-// together with the dictionary it came from. ValidateCache drops the entry when the model is unloaded.
-struct LightsTex { RwTexDictionary* dict; RwTexture* off; RwTexture* on; };
-static std::unordered_map<int, LightsTex> gLightsTexCache;
-
-// A cached pair is still good while both textures sit in that dictionary under their names.
-static bool LightsTexValid(const LightsTex& t) {
-    if (!t.off) return true;
-    __try {
-        return t.off->dict == t.dict && t.on->dict == t.dict &&
-            _stricmp(t.off->name, "vehiclelights") == 0 && _stricmp(t.on->name, "vehiclelights_on") == 0;
-    }
-    __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
-}
-
 // The game lights lenses with two globals (ms_pLightsTexture / ms_pLightsOnTexture). For the duration of a vehicle's setup or of our
 // material update they are pointed at that car's own "vehiclelights" / "vehiclelights_on" when its TXD has both. Whatever the globals
 // held when the redirect started is what gets written back afterwards (never a copy taken earlier), so a reloaded vehicle.txd or
 // another mod changing the globals cannot leave a stale pointer behind. Calls may nest: only the outermost one saves and restores.
+// The pair is looked up in the model's TXD on every call, so nothing about it can go stale.
 static RwTexture* gSavedLightsOff = nullptr;
 static RwTexture* gSavedLightsOn = nullptr;
 static int gRedirectDepth = 0;
@@ -165,15 +151,11 @@ static void RedirectGlobals(int model) {
 
     RwTexDictionary* dict = TxdDictOf(model);
     if (!dict) return;
-    auto it = gLightsTexCache.find(model);
-    if (it == gLightsTexCache.end() || it->second.dict != dict || !LightsTexValid(it->second)) {
-        LightsTex t = { dict, FindInDict(dict, "vehiclelights"), FindInDict(dict, "vehiclelights_on") };
-        if (!(t.off && t.on)) t.off = t.on = nullptr;
-        it = gLightsTexCache.insert_or_assign(model, t).first;
-    }
-    if (it->second.off) {
-        CVehicleModelInfo::ms_pLightsTexture = it->second.off;
-        CVehicleModelInfo::ms_pLightsOnTexture = it->second.on;
+    RwTexture* off = FindInDict(dict, "vehiclelights");
+    RwTexture* on = FindInDict(dict, "vehiclelights_on");
+    if (off && on) {
+        CVehicleModelInfo::ms_pLightsTexture = off;
+        CVehicleModelInfo::ms_pLightsOnTexture = on;
     }
 }
 
@@ -740,10 +722,6 @@ static void ValidateCache() {
         const bool gone = !mi || !mi->m_pRwObject || reinterpret_cast<RpClump*>(mi->m_pRwObject) != it->second.templ;
         it = gone ? gCache.erase(it) : std::next(it);
     }
-    for (auto it = gLightsTexCache.begin(); it != gLightsTexCache.end();) {
-        CBaseModelInfo* mi = CModelInfo::GetModelInfo(it->first);
-        it = (!mi || !mi->m_pRwObject) ? gLightsTexCache.erase(it) : std::next(it);   // model unloaded: its TXD may go with it
-    }
 }
 
 static RpMaterial* CollectMaterial(RpMaterial* m, void* data) {
@@ -1265,12 +1243,12 @@ public:
             HookNativeCarLightShadow();
             InstallHook();
             if (gDisableBeam) DisableNativeHeadLightBeam();
-            gCache.clear(); gStates.clear(); gLightsTexCache.clear(); gLightCache.clear();
+            gCache.clear(); gStates.clear(); gLightCache.clear();
             };
         // loading a save / restarting: every vehicle and model clump is rebuilt, so cached pointers and states are void
         Events::reInitGameEvent += [] {
             gCache.clear(); gStates.clear(); gHighCount = 0; gTailOffCount = 0;
-            gLightsTexCache.clear(); gLightCache.clear(); gClumpOwner.clear();
+            gLightCache.clear(); gClumpOwner.clear();
             gRedirectDepth = 0;
             };
         Events::gameProcessEvent += [] {
