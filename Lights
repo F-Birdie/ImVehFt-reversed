@@ -48,7 +48,8 @@ using namespace plugin;
 #pragma comment(lib, "user32.lib")   // GetAsyncKeyState, GetForegroundWindow, GetWindowThreadProcessId
 
 // ------------------------------------------------------------------ config
-static const float kMaxAlpha = 80.0f;
+static const float kMaxAlpha = 90.0f;
+static const float kPrmAlpha = 120.0f;       // max alpha of lights that have a _prm tag (lights without one use kMaxAlpha; brake lights keep kMaxAlpha with kBrakeAlphaMul)
 static const float kFarClip = 150.0f;
 
 // Shadow budget. CShadows only keeps a small fixed number of stored shadows per frame, so shadows are stored nearest vehicle first
@@ -236,6 +237,7 @@ struct LightDef {
     uint8_t  stype;         // _prm T: 0 directional, 1 inverse directional, 2 point light
     uint8_t  ssize;         // _prm S: shadow size 0..15 (0 = no shadow)
     float    faceR, faceF;  // facing in vehicle space (right, forward weights)
+    bool     prm;           // the name carries a usable _prm tag (its colour was read)
 };
 
 static bool HexVal(char c, int& v) {
@@ -261,7 +263,7 @@ static bool ParseLight(const char* nm, LightDef& L) {
     }
     if (!p) return false;
 
-    L.kind = kind; L.omni = false;
+    L.kind = kind; L.omni = false; L.prm = false;
     // shadow defaults (IVF readme: indicators and fog lights directional, brake and reverse lights inversed). The capture of a car with
     // default indicators shows a shadow of size 0.6 = 6 * 0.1; no shadow was seen for the default brake lights.
     L.stype = (kind == K_BRAKE || kind == K_REVERSE) ? 1 : 0;
@@ -294,20 +296,32 @@ static bool ParseLight(const char* nm, LightDef& L) {
     case K_TURN:    L.r = 240; L.g = 180; L.b = 0;   break;
     }
 
-    // _prm<RRGGBB><T><C><S>; anything between the side and "_prm" is the free suffix (2, a, b, ...)
+    // _prm<RRGGBB><T><C><S>; anything between the side and "_prm" is the free suffix (2, a, b, ...).
+    // The tag can be cut short (models use both "_prm27661d04" and "_prm27661d040"): the digits that are there are used, the
+    // missing ones keep the defaults above. With fewer than the 6 colour digits the tag is ignored.
     const char* prm = strstr(rest, "_prm");
     if (prm) {
         const char* q = prm + 4;
-        int d[9]; bool ok = true;
-        for (int i = 0; i < 9; ++i) { if (!q[i] || !HexVal(q[i], d[i])) { ok = false; break; } }
-        if (ok) {
+        int d[9]; int nd = 0;
+        while (nd < 9 && q[nd] && HexVal(q[nd], d[nd])) ++nd;
+        if (nd >= 6) {
+            L.prm = true;
             L.r = (uint8_t)(d[0] * 16 + d[1]);
             L.g = (uint8_t)(d[2] * 16 + d[3]);
             L.b = (uint8_t)(d[4] * 16 + d[5]);
-            if (d[6] == 2) L.omni = true;
-            L.stype = (uint8_t)(d[6] > 2 ? 0 : d[6]);
-            L.ssize = (uint8_t)d[8];
-            C = d[7];
+            // lift the colour to full brightness (brightest channel = 255, hue unchanged): the hex value only picks the hue
+            const int mx = (std::max)({ (int)L.r, (int)L.g, (int)L.b });
+            if (mx > 0) {
+                L.r = (uint8_t)(L.r * 255 / mx);
+                L.g = (uint8_t)(L.g * 255 / mx);
+                L.b = (uint8_t)(L.b * 255 / mx);
+            }
+            if (nd >= 7) {
+                if (d[6] == 2) L.omni = true;
+                L.stype = (uint8_t)(d[6] > 2 ? 0 : d[6]);
+            }
+            if (nd >= 8) C = d[7];
+            if (nd >= 9) L.ssize = (uint8_t)d[8];
         }
     }
     if (C <= 0) return false;
@@ -1201,7 +1215,8 @@ static void ProcessVehicle(CVehicle* v, bool shadowPass) {
             }
         }
 
-        float alpha = kMaxAlpha;
+        const float maxAlpha = (L.prm && L.kind != K_BRAKE) ? kPrmAlpha : kMaxAlpha;
+        float alpha = maxAlpha;
         if (!L.omni) {
             // world position of the light and of its facing, then the angle to the camera
             CVector w(m->pos.x + m->right.x * pos.x + m->up.x * pos.y + m->at.x * pos.z,
@@ -1218,7 +1233,7 @@ static void ProcessVehicle(CVehicle* v, bool shadowPass) {
             float k = 2.0f * c;
             if (k <= 0.0f) continue;
             if (k > 1.0f) k = 1.0f;
-            alpha = kMaxAlpha * k;
+            alpha = maxAlpha * k;
         }
         if (alpha < 1.0f) continue;
 
