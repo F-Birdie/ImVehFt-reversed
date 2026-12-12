@@ -17,7 +17,6 @@
 
 #include <windows.h>
 #include <cstdint>
-#include <cstdio>
 #include <cstring>
 #include <cmath>
 #include <algorithm>
@@ -82,7 +81,6 @@ static CVehicle* gTailOff[64];
 static int gTailOffCount = 0;
 
 static int gTurnDelay = 500;
-static bool gDebug = false;   // [LIGHTSLITE] debug=1 in ImVehFt.ini: writes LightsLite.log next to the exe
 static int gKeyFog = 74, gKeyTurnL = 90, gKeyTurnR = 67, gKeyHazard = 8, gKeyTurnOff = 88, gKeyHeadlight = 71;
 
 static bool gDisableBeam = true;
@@ -106,8 +104,10 @@ static void LoadIni() {
 
 // Disables the default SA 2D headlight beam (CVehicle::DoHeadLightBeam, 0x6E0E20,
 // thiscall, 3 stack args) by making it return immediately: ret 0Ch
+// Left alone when the function already starts with a jump or a return (another mod has detoured or patched it).
 static void DisableNativeHeadLightBeam() {
     BYTE* fn = (BYTE*)0x6E0E20;
+    if (fn[0] == 0xE9 || fn[0] == 0xC2) return;
     DWORD oldProt;
     if (!VirtualProtect(fn, 3, PAGE_EXECUTE_READWRITE, &oldProt)) return;
     fn[0] = 0xC2;
@@ -250,7 +250,7 @@ struct LightDef {
     float    radius;
     bool     omni;          // _prm type 2: point light, no angle fade
     uint8_t  pos;           // indicators only: 0 front, 1 middle, 2 rear
-    bool     alive;         // false when the body part carrying the dummy has been blown off
+    uint32_t nameHash;      // hash of the dummy's lower-case name: tells the cached light from another frame at the same address
     uint8_t  stype;         // _prm T: 0 directional, 1 inverse directional, 2 point light
     uint8_t  ssize;         // _prm S: shadow size 0..15 (0 = no shadow)
     float    faceR, faceF;  // facing in vehicle space (right, forward weights)
@@ -488,6 +488,12 @@ static bool VehicleSpaceFacing(RwFrame* frame, RwFrame* root, float* fr, float* 
     __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
 }
 
+static uint32_t HashName(const char* s) {
+    uint32_t h = 2166136261u;
+    for (; *s; ++s) h = (h ^ (uint8_t)*s) * 16777619u;
+    return h;
+}
+
 static std::vector<LightDef>* gOut;
 
 // Only frames that are linked under the clump root are visited, so extras that VehFuncs has removed never show up.
@@ -499,7 +505,7 @@ static void Walk(RwFrame* f, int depth) {
         LightDef L;
         if (NameLower(f, nm, sizeof nm) && ParseLight(nm, L) && IsEmptyFrame(f)) {
             L.frame = f;
-            L.alive = true;
+            L.nameHash = HashName(nm);
             gOut->push_back(L);
         }
         if (f->child && depth < 12) Walk((RwFrame*)f->child, depth + 1);
@@ -512,9 +518,11 @@ static void CollectLights(RwFrame* root, std::vector<LightDef>& out) {
     __try { Walk((RwFrame*)root->child, 0); }
     __except (EXCEPTION_EXECUTE_HANDLER) {}
 }
+
 // Parsed lights per vehicle (frame pointers and parsed definitions, facing still the unrotated base). The entry is rebuilt when the
-// vehicle's clump, root frame or model differs, or when any cached light frame is no longer linked under the root (VehFuncs removing
-// extras). The game process pass drops the entries of vehicles that no longer exist.
+// vehicle's pool reference, clump, root frame or model differs, or when any cached light is no longer the same light (its frame is not
+// linked under the root any more, or no longer has the name it was parsed from: VehFuncs removing extras). The game process pass
+// drops the entries of vehicles that no longer exist.
 struct LightCache {
     RpClump* clump = nullptr;
     RwFrame* root = nullptr;
@@ -536,11 +544,17 @@ static bool FrameUnder(RwFrame* f, RwFrame* root) {
     __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
 }
 
+static bool LightFrameValid(const LightDef& d, RwFrame* root) {
+    char nm[48];
+    return FrameUnder(d.frame, root) && NameLower(d.frame, nm, sizeof nm) && HashName(nm) == d.nameHash;
+}
+
 static const LightCache& LightsOf(CVehicle* v, RwFrame* root) {
     LightCache& c = gLightCache[v];
+    c.seen = gFrameNo;          // an entry created during the process pass must survive that pass's cleanup
     const int ref = CPools::GetVehicleRef(v);
     bool ok = c.valid && c.ref == ref && c.clump == v->m_pRwClump && c.root == root && c.model == v->m_nModelIndex;
-    for (size_t i = 0; ok && i < c.defs.size(); ++i) ok = FrameUnder(c.defs[i].frame, root);
+    for (size_t i = 0; ok && i < c.defs.size(); ++i) ok = LightFrameValid(c.defs[i], root);
     if (!ok) {
         CollectLights(root, c.defs);
         c.ref = ref; c.clump = v->m_pRwClump; c.root = root; c.model = v->m_nModelIndex; c.valid = true;
@@ -554,6 +568,7 @@ struct State {
     int      turn = 0;            // 0 off, 1 left, 2 right, 3 hazards
     uint32_t turnStart = 0;
     int      model = -1;
+    int      ref = -1;            // pool reference of the vehicle: a new car in the same pool slot gets a different one
     uint32_t lastSeen = 0;
     bool     active = false;      // the player has driven this car: its lights stay as they were after getting out
     bool     brake = false, rev = false, head = false;   // last state while driven
@@ -568,7 +583,7 @@ static CVehicle* RootOf(CVehicle* v) {
 static State* FindState(CVehicle* root) {
     auto it = gStates.find(root);
     if (it == gStates.end()) return nullptr;
-    if (it->second.model != root->m_nModelIndex) { gStates.erase(it); return nullptr; }   // pointer reused by another model
+    if (it->second.model != root->m_nModelIndex || it->second.ref != CPools::GetVehicleRef(root)) { gStates.erase(it); return nullptr; }   // pointer reused by another vehicle
     return &it->second;
 }
 
@@ -578,6 +593,7 @@ static State& GetState(CVehicle* root) {
     State& n = gStates[root];
     n = State();
     n.model = root->m_nModelIndex;
+    n.ref = CPools::GetVehicleRef(root);
     return n;
 }
 
@@ -609,14 +625,6 @@ static bool Pressed(int vk) {
 
 static void ProcessInput() {
     uint32_t now = CTimer::m_snTimeInMilliseconds;
-
-    // purge states that have not been rendered for a while
-    static uint32_t lastPurge = 0;
-    if (now - lastPurge > 3000) {
-        lastPurge = now;
-        for (auto it = gStates.begin(); it != gStates.end();)
-            it = (now - it->second.lastSeen > 10000) ? gStates.erase(it) : std::next(it);
-    }
 
     // all keys are polled every frame so the edge state stays in sync even while input is blocked
     bool fog = Pressed(gKeyFog), tl = Pressed(gKeyTurnL), tr = Pressed(gKeyTurnR),
@@ -713,13 +721,14 @@ static bool MatOn(const MatDef& d) {
 struct LampMat {
     RpMaterial* mat;
     RwTexture* original;
-    RwTexture* lit;
     const MatDef* def;
     float       origAmb, origDiff;
     bool        failed;      // touching this material faulted once: it is skipped from then on (the entry is never re-collected)
 };
 struct ModelCache {
     RpClump* templ = nullptr;
+    RpAtomic* atomic = nullptr;     // the template's first atomic and its geometry when it was collected: they change when the template
+    RpGeometry* geom = nullptr;     // is rebuilt (even at the same address), recolouring the materials does not touch them
     bool collected = false;  // this template has been collected; the marker colours are neutralised afterwards, so it is done once
     std::vector<LampMat> mats;
 };
@@ -747,7 +756,7 @@ static RpMaterial* CollectMaterial(RpMaterial* m, void* data) {
         if (c->red != d.r || c->green != d.g || c->blue != d.b) continue;
         if (d.kind == K_HLAMP || d.kind == K_TLAMP) continue;
         static_cast<std::vector<LampMat>*>(data)->push_back(
-            { m, tex, CVehicleModelInfo::ms_pLightsOnTexture, &d, m->surfaceProps.ambient, m->surfaceProps.diffuse, false });
+            { m, tex, &d, m->surfaceProps.ambient, m->surfaceProps.diffuse, false });
         RwRGBA* mc = (RwRGBA*)c;
         mc->red = 255; mc->green = 255; mc->blue = 255;
         return m;
@@ -784,30 +793,37 @@ static bool TryApply(const LampMat& l, bool litWanted) {
     __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
 }
 
-// The entry still describes its template when every material it holds is still the one this plugin neutralised (white). A template that
-// was freed and rebuilt, even at the same address, has fresh marker colours there, or other memory.
-static bool CacheMatsIntact(const ModelCache& c) {
+// The template's identity: its first atomic and that atomic's geometry. Both are read from the live template, never from cached pointers.
+static RpAtomic* FirstAtomicCB(RpAtomic* a, void* data) { *(RpAtomic**)data = a; return nullptr; }   // NULL stops the walk
+
+static bool TemplateIdentity(RpClump* clump, RpAtomic** atomic, RpGeometry** geom) {
     __try {
-        for (const LampMat& l : c.mats) {
-            if (l.failed) continue;
-            const RwRGBA* col = RpMaterialGetColor(l.mat);
-            if (!col || col->red != 255 || col->green != 255 || col->blue != 255) return false;
-        }
+        RpAtomic* first = nullptr;
+        RpClumpForAllAtomics(clump, FirstAtomicCB, &first);
+        *atomic = first;
+        *geom = first ? RpAtomicGetGeometry(first) : nullptr;
         return true;
     }
     __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
 }
 
-// Collects a model's lamp materials once per template clump (ValidateCache drops the entry when the clump is gone or replaced, which
-// makes the next call collect the new one). A model without lamp materials is not walked again either.
+static bool TemplateSame(RpClump* templ, const ModelCache& c) {
+    RpAtomic* a = nullptr; RpGeometry* g = nullptr;
+    return TemplateIdentity(templ, &a, &g) && a == c.atomic && g == c.geom;
+}
+
+// Collects a model's lamp materials once per template clump (ValidateCache drops the entry when the clump is gone or replaced; a template
+// rebuilt at the same address is caught by TemplateSame, which makes the next call collect the new one). A model without lamp materials
+// is not walked again either.
 static void EnsureCollected(int model) {
     CBaseModelInfo* mi = CModelInfo::GetModelInfo(model);
     if (!mi || !mi->m_pRwObject) return;
     ModelCache& c = gCache[model];
     RpClump* templ = reinterpret_cast<RpClump*>(mi->m_pRwObject);
-    if (c.collected && c.templ == templ && CacheMatsIntact(c)) return;
+    if (c.collected && c.templ == templ && TemplateSame(templ, c)) return;
     c.templ = templ;
     c.mats.clear();
+    TemplateIdentity(templ, &c.atomic, &c.geom);
     TryCollect(templ, &c.mats);
     c.collected = true;
 }
@@ -1068,10 +1084,9 @@ static void ProcessVehicle(CVehicle* v, bool shadowPass) {
     const bool paused = FrontEndMenuManager.m_bMenuActive || CTimer::m_UserPause || CTimer::m_CodePause;
     const bool shadowsNow = shadowPass && !paused && ShadowWorthStoring(cam, m->pos);
     const bool highShadow = high && (broken & 3) != 3;
-    if (shadowsNow) {
-        LoadShadowTextures();
-        if (highShadow && gHighCount < 16) gHighVeh[gHighCount++] = v;
-    }
+    if (shadowsNow) LoadShadowTextures();
+    // the native high-beam shadow is suppressed whether or not our own is stored this frame (paused, behind the camera)
+    if (shadowPass && highShadow && gHighCount < 16) gHighVeh[gHighCount++] = v;
 
     // High beam: replaces the headlight glow with a bigger one (from the captures: radius ~ 1.43 * c instead of ~0.385 * c,
     // colour ~ (170,170,158) * c, alpha 128, far 270, fade speed 15, c = cosine between the car's forward and the camera).
@@ -1241,8 +1256,7 @@ static void ProcessVehicle(CVehicle* v, bool shadowPass) {
 }
 
 // ------------------------------------------------------------------ plugin
-// ------------------------------------------------------------------ plugin
-// ------------------------------------------------------------------ plugin
+
 class LightsLite {
 public:
     LightsLite() {
