@@ -982,25 +982,28 @@ static bool ShadowWorthStoring(const CVector& cam, const CVector& pos) {
 }
 
 // ------------------------------------------------------------------ native headlight shadow (suppressed while the high beam is on)
-// The game CShadows::StoreCarLightShadow (0x70C750) is called from the headlight code of every vehicle. All of its call sites are
+// The game CShadows::StoreCarLightShadow (0x70C500) is called from the headlight code of every vehicle. All of its call sites are
 // redirected here; the high-beam shadow replaces it for the cars in gHighVeh, so the two no longer stack on top of each other.
 typedef void(__cdecl* StoreCarLightFn)(CVehicle*, int, RwTexture*, CVector*, float, float, float, float,
     unsigned char, unsigned char, unsigned char, float);
-static const StoreCarLightFn OrigStoreCarLight = (StoreCarLightFn)0x70C750;
+static const StoreCarLightFn OrigStoreCarLight = (StoreCarLightFn)0x70C500;
 static CVehicle* gHighVeh[16]; static int gHighCount = 0;
 
 
 static void __cdecl HookStoreCarLight(CVehicle* v, int id, RwTexture* t, CVector* p, float fx, float fy, float sx, float sy,
     unsigned char r, unsigned char g, unsigned char b, float maxAngle) {
     for (int i = 0; i < gHighCount; ++i) if (gHighVeh[i] == v) return;
-    OrigStoreCarLight(v, id, t, p, fx, fy, sx, sy, r, g, b, maxAngle);
+    // maxAngle makes the game drop the shadow at once when it lies that far behind the camera's heading (in 2D). That is the sharp
+    // blink, and it also hits when looking down at the car from above. A huge value switches that test off; the game's own
+    // distance fade (from about 20 m, gone at 27 m) is left as it is.
+    OrigStoreCarLight(v, id, t, p, fx, fy, sx, sy, r, g, b, 1.0e9f);
 }
 
 static void HookNativeCarLightShadow() {
     for (uintptr_t a = 0x401000; a < 0x857000 - 5; ++a) {
         __try {
             if (*(uint8_t*)a != 0xE8) continue;
-            if ((uintptr_t)(a + 5 + *(int32_t*)(a + 1)) != 0x70C750) continue;
+            if ((uintptr_t)(a + 5 + *(int32_t*)(a + 1)) != 0x70C500) continue;
             DWORD old;
             if (!VirtualProtect((void*)a, 5, PAGE_EXECUTE_READWRITE, &old)) continue;
             *(int32_t*)(a + 1) = (int32_t)((uintptr_t)&HookStoreCarLight - (a + 5));
