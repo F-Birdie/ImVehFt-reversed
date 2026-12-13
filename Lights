@@ -1333,6 +1333,461 @@ static void HideOriginHeadlights(CVehicle* v) {
         CCoronas::RegisterCorona((uint32_t)(uintptr_t)v + k, v, 0, 0, 0, 0, origin, 0.0f, kFarClip,
             CORONATYPE_HEADLIGHT, FLARETYPE_NONE, true, false, 0, 0.0f, false, 0.5f, 0, 15.0f, false, false);
 }
+// ------------------------------------------------------------------ emergency lights (.eml)
+// ImVehFt\eml\*.eml (any file name): "<model id> <light count>", then per light
+//   id parent R G B A type corona shadow inertia switches startState time1 ... timeN
+// R G B A are hex bytes. type: 0 directional (forward along the dummy), 1 inverse directional (backward), 2 non-directional.
+// The dummy is light_em<id>, the lamp material has the colour (256 - id, 0, 0). The last time is the loop length: the state flips at
+// every earlier time, then the pattern starts again from the start state. The lights run while the vehicle's siren flag is on.
+static const float kEmlFadeSpeed = 1.0f;        // multiplies the .eml flash inertia (inertia / 100 = share of the way to the target per 1/30 s)
+static const float kEmlShadowUnit = 0.1f;       // .eml shadow size * this = size in metres (same unit as the _prm S digit)
+static const float kEmlOffBrightness = 0.15f;   // lamp surface when off: the light's colour multiplied by this (lit = the full colour)
+static const float kEmlOffAmbient = 5.0f;       // lamp surface when off: material ambient
+static const float kEmlOffDiffuse = 10.0f;       // lamp surface when off: material diffuse
+static const float kEmlLitAmbient = 15.0f;      // lamp surface fully lit: material ambient
+static const float kEmlLitDiffuse = 30.0f;      // lamp surface fully lit: material diffuse
+static const bool  kEmlUseAllTimes = false;     // true: every number after the start state on a light's line is a switch time, not only the declared count
+
+struct EmLight {
+    uint8_t r = 0, g = 0, b = 0, a = 0;
+    uint8_t type = 0;
+    float   corona = 0.0f, shadow = 0.0f, inertia = 0.0f;
+    bool    startOn = false;
+    std::vector<uint32_t> times;   // the last one is the loop length
+};
+struct EmConfig {
+    EmLight light[17];
+    bool    has[17] = {};
+};
+static std::unordered_map<int, EmConfig> gEmConfigs;
+
+static bool EmNum(const std::string& s, double& out) {
+    char* e = nullptr;
+    out = strtod(s.c_str(), &e);
+    return e != s.c_str() && !*e;
+}
+
+// A colour byte is hex; a value that does not fit a hex byte (255) is read as decimal.
+static bool EmByte(const std::string& s, int& out) {
+    char* e = nullptr;
+    long v = strtol(s.c_str(), &e, 16);
+    if (e == s.c_str() || *e || v < 0) return false;
+    if (v > 255) {
+        v = strtol(s.c_str(), &e, 10);
+        if (e == s.c_str() || *e || v < 0) return false;
+        if (v > 255) v = 255;
+    }
+    out = (int)v;
+    return true;
+}
+
+static void LoadEmlFile(const char* path) {
+    FILE* f = fopen(path, "rb");
+    if (!f) return;
+    std::string txt; char buf[4096]; size_t n;
+    while ((n = fread(buf, 1, sizeof buf, f)) > 0) txt.append(buf, n);
+    fclose(f);
+
+    // one line = one record, '#' starts a comment
+    std::vector<std::vector<std::string>> lines;
+    size_t i = 0;
+    while (i < txt.size()) {
+        size_t e = txt.find('\n', i);
+        if (e == std::string::npos) e = txt.size();
+        std::vector<std::string> tok;
+        size_t j = i;
+        while (j < e && txt[j] != '#') {
+            if (txt[j] <= ' ') { ++j; continue; }
+            size_t k = j;
+            while (k < e && txt[k] > ' ' && txt[k] != '#') ++k;
+            tok.emplace_back(txt, j, k - j);
+            j = k;
+        }
+        if (!tok.empty()) lines.push_back(std::move(tok));
+        i = e + 1;
+    }
+    if (lines.empty() || lines[0].size() < 2) return;
+
+    double model, count;
+    if (!EmNum(lines[0][0], model) || !EmNum(lines[0][1], count) || count < 1) return;
+    EmConfig cfg;
+    bool any = false;
+    for (size_t li = 1; li < lines.size(); ++li) {
+        const std::vector<std::string>& t = lines[li];
+        if (t.size() < 13) continue;
+        double id, type, corona, shadow, inertia, nsw, start;
+        int r, g, b, a;
+        if (!EmNum(t[0], id) || !EmByte(t[2], r) || !EmByte(t[3], g) || !EmByte(t[4], b) || !EmByte(t[5], a) ||
+            !EmNum(t[6], type) || !EmNum(t[7], corona) || !EmNum(t[8], shadow) || !EmNum(t[9], inertia) ||
+            !EmNum(t[10], nsw) || !EmNum(t[11], start)) continue;
+        if (id < 1 || id > 16 || nsw < 1) continue;
+        size_t take = t.size() - 12;
+        if (!kEmlUseAllTimes && take > (size_t)nsw) take = (size_t)nsw;
+        EmLight L;
+        L.r = (uint8_t)r; L.g = (uint8_t)g; L.b = (uint8_t)b; L.a = (uint8_t)a;
+        L.type = (uint8_t)type; L.corona = (float)corona; L.shadow = (float)shadow; L.inertia = (float)inertia;
+        L.startOn = start != 0.0;
+        bool bad = false;
+        for (size_t j = 0; j < take; ++j) {
+            double tv;
+            if (!EmNum(t[12 + j], tv) || tv < 0) { bad = true; break; }
+            L.times.push_back((uint32_t)tv);
+        }
+        if (bad || L.times.empty()) continue;
+        cfg.light[(int)id] = L;
+        cfg.has[(int)id] = true;
+        any = true;
+    }
+    if (any) gEmConfigs[(int)model] = cfg;
+}
+
+static void LoadEmlFiles() {
+    gEmConfigs.clear();
+    char path[MAX_PATH];
+    if (!GetModuleFileNameA(nullptr, path, MAX_PATH)) return;
+    char* slash = strrchr(path, '\\');
+    if (!slash) return;
+    *(slash + 1) = 0;
+    const std::string dir = std::string(path) + "ImVehFt\\eml\\";
+    WIN32_FIND_DATAA fd;
+    HANDLE h = FindFirstFileA((dir + "*.eml").c_str(), &fd);
+    if (h == INVALID_HANDLE_VALUE) return;
+    do {
+        if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) LoadEmlFile((dir + fd.cFileName).c_str());
+    } while (FindNextFileA(h, &fd));
+    FindClose(h);
+}
+
+// The state of one light at time t (ms since the siren came on).
+static bool EmPattern(const EmLight& L, uint32_t t) {
+    const uint32_t period = L.times.back();
+    if (period == 0) return L.startOn;
+    t %= period;
+    bool on = L.startOn;
+    for (size_t k = 0; k + 1 < L.times.size(); ++k) {
+        if (t >= L.times[k]) on = !on; else break;
+    }
+    return on;
+}
+
+// Per vehicle: when the siren came on and every light's current brightness (0..1, after the fade).
+struct EmState {
+    int      ref = -1;
+    bool     sirenOn = false;
+    bool     hidden = false;   // the siren flag is hidden from the game's pre-render (EmHideSiren)
+    uint32_t start = 0, last = 0, seen = 0;
+    float    level[17] = {};
+};
+static std::unordered_map<CVehicle*, EmState> gEm;
+
+// The light_em<id> dummies of a vehicle, found like the other dummies (linked frames only) and kept until the vehicle changes.
+struct EmFrames {
+    RpClump* clump = nullptr;
+    RwFrame* root = nullptr;
+    int      ref = -1;
+    bool     valid = false;
+    uint32_t seen = 0;
+    RwFrame* fr[17] = {};
+};
+static std::unordered_map<CVehicle*, EmFrames> gEmFrames;
+static EmFrames* gEmWalkOut = nullptr;
+
+static bool EmNameIs(RwFrame* f, int id) {
+    char nm[48], want[16];
+    if (!NameLower(f, nm, sizeof nm)) return false;
+    sprintf_s(want, "light_em%d", id);
+    return strcmp(nm, want) == 0;
+}
+
+static void EmWalk(RwFrame* f, int depth) {
+    for (int guard = 0; f && guard < 2048; f = (RwFrame*)f->next, ++guard) {
+        char nm[48];
+        if (NameLower(f, nm, sizeof nm) && strncmp(nm, "light_em", 8) == 0) {
+            const char* d = nm + 8;
+            int id = 0; bool ok = *d != 0;
+            for (; *d; ++d) {
+                if (*d < '0' || *d > '9' || id > 99) { ok = false; break; }
+                id = id * 10 + (*d - '0');
+            }
+            if (ok && id >= 1 && id <= 16 && !gEmWalkOut->fr[id] && IsEmptyFrame(f)) gEmWalkOut->fr[id] = f;
+        }
+        if (f->child && depth < 12) EmWalk((RwFrame*)f->child, depth + 1);
+    }
+}
+
+static const EmFrames& EmFramesOf(CVehicle* v, RwFrame* root) {
+    EmFrames& c = gEmFrames[v];
+    c.seen = gFrameNo;
+    const int ref = CPools::GetVehicleRef(v);
+    bool ok = c.valid && c.ref == ref && c.clump == v->m_pRwClump && c.root == root;
+    for (int id = 1; ok && id <= 16; ++id)
+        if (c.fr[id]) ok = FrameUnder(c.fr[id], root) && EmNameIs(c.fr[id], id);
+    if (!ok) {
+        for (RwFrame*& q : c.fr) q = nullptr;
+        gEmWalkOut = &c;
+        __try { EmWalk((RwFrame*)root->child, 0); }
+        __except (EXCEPTION_EXECUTE_HANDLER) {}
+        c.ref = ref; c.clump = v->m_pRwClump; c.root = root; c.valid = true;
+    }
+    return c;
+}
+
+// Lamp materials of a model (collected once per template clump, like the other lamp materials). r, g, b = the light's colour.
+struct EmMat { RpMaterial* mat; int id; float origAmb, origDiff; uint8_t r, g, b; bool failed; };
+struct EmModel {
+    RpClump* templ = nullptr;
+    RpAtomic* atomic = nullptr;
+    RpGeometry* geom = nullptr;
+    bool collected = false;
+    std::vector<EmMat> mats;
+};
+static std::unordered_map<int, EmModel> gEmModels;
+static const EmConfig* gEmCollectCfg = nullptr;
+
+static RpMaterial* EmCollectMaterial(RpMaterial* m, void* data) {
+    if (!m) return m;
+    const RwRGBA* c = RpMaterialGetColor(m);
+    if (!c || c->green != 0 || c->blue != 0 || c->red < 240) return m;
+    const int id = 256 - c->red;
+    if (id < 1 || id > 16 || !gEmCollectCfg->has[id]) return m;
+    const EmLight& L = gEmCollectCfg->light[id];
+    static_cast<std::vector<EmMat>*>(data)->push_back({ m, id, m->surfaceProps.ambient, m->surfaceProps.diffuse, L.r, L.g, L.b, false });
+    RwRGBA* mc = (RwRGBA*)c;
+    mc->red = (uint8_t)(L.r * kEmlOffBrightness); mc->green = (uint8_t)(L.g * kEmlOffBrightness); mc->blue = (uint8_t)(L.b * kEmlOffBrightness);
+    return m;
+}
+static RpAtomic* EmCollectAtomic(RpAtomic* a, void* data) {
+    if (!a) return a;
+    if (RpGeometry* g = RpAtomicGetGeometry(a)) RpGeometryForAllMaterials(g, EmCollectMaterial, data);
+    return a;
+}
+static bool EmTryCollect(RpClump* clump, std::vector<EmMat>* out) {
+    __try { RpClumpForAllAtomics(clump, EmCollectAtomic, out); return true; }
+    __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+
+static void EnsureEmCollected(int model, const EmConfig& cfg) {
+    CBaseModelInfo* mi = CModelInfo::GetModelInfo(model);
+    if (!mi || !mi->m_pRwObject) return;
+    EmModel& c = gEmModels[model];
+    RpClump* templ = reinterpret_cast<RpClump*>(mi->m_pRwObject);
+    RpAtomic* a = nullptr; RpGeometry* g = nullptr;
+    if (c.collected && c.templ == templ && TemplateIdentity(templ, &a, &g) && a == c.atomic && g == c.geom) return;
+    c.templ = templ;
+    c.mats.clear();
+    TemplateIdentity(templ, &c.atomic, &c.geom);
+    gEmCollectCfg = &cfg;
+    EmTryCollect(templ, &c.mats);
+    c.collected = true;
+}
+
+// One colour channel of the lamp surface: the light's colour times kEmlOffBrightness when off, the full colour when lit.
+static uint8_t EmMix(uint8_t c, float lv) {
+    const float off = c * kEmlOffBrightness;
+    return (uint8_t)(off + (c - off) * lv + 0.5f);
+}
+
+// The lamp surface goes from the off values to the lit values (kEmlOff* / kEmlLit*), blended by the light's brightness.
+static bool EmApply(const EmMat& m, float lv) {
+    __try {
+        if (!m.mat) return true;
+        if (RwRGBA* c = (RwRGBA*)RpMaterialGetColor(m.mat)) {
+            c->red = EmMix(m.r, lv); c->green = EmMix(m.g, lv); c->blue = EmMix(m.b, lv);
+        }
+        const float amb = kEmlOffAmbient + (kEmlLitAmbient - kEmlOffAmbient) * lv;
+        const float diff = kEmlOffDiffuse + (kEmlLitDiffuse - kEmlOffDiffuse) * lv;
+        if (m.mat->surfaceProps.ambient != amb)  m.mat->surfaceProps.ambient = amb;
+        if (m.mat->surfaceProps.diffuse != diff) m.mat->surfaceProps.diffuse = diff;
+        return true;
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+
+// Game process pass: pattern, fade and shadows.
+static void EmProcess() {
+    if (gEmConfigs.empty()) return;
+    auto* pool = CPools::ms_pVehiclePool;
+    if (!pool) return;
+    const uint32_t now = CTimer::m_snTimeInMilliseconds;
+    const bool paused = FrontEndMenuManager.m_bMenuActive || CTimer::m_UserPause || CTimer::m_CodePause;
+    const CVector cam = TheCamera.GetPosition();
+
+    for (auto it = gEmModels.begin(); it != gEmModels.end();) {
+        CBaseModelInfo* mi = CModelInfo::GetModelInfo(it->first);
+        const bool gone = !mi || !mi->m_pRwObject || reinterpret_cast<RpClump*>(mi->m_pRwObject) != it->second.templ;
+        it = gone ? gEmModels.erase(it) : std::next(it);
+    }
+
+    for (int i = 0; i < pool->m_nSize; ++i) {
+        CVehicle* v = pool->GetAt(i);
+        if (!v) continue;
+        auto ci = gEmConfigs.find(v->m_nModelIndex);
+        if (ci == gEmConfigs.end()) continue;
+        const EmConfig& cfg = ci->second;
+
+        EmState& st = gEm[v];
+        const int ref = CPools::GetVehicleRef(v);
+        if (st.ref != ref) { st = EmState(); st.ref = ref; }
+        st.seen = gFrameNo;
+        auto fi = gEmFrames.find(v);
+        if (fi != gEmFrames.end()) fi->second.seen = gFrameNo;
+        if (v->m_pRwClump) EnsureEmCollected(v->m_nModelIndex, cfg);
+
+        const bool siren = v->bSirenOrAlarm;
+        if (siren && !st.sirenOn) st.start = now;
+        st.sirenOn = siren;
+        const uint32_t dt = (st.last && now >= st.last) ? (std::min<uint32_t>)(now - st.last, 250u) : 0u;
+        st.last = now;
+
+        bool lit = false;
+        for (int id = 1; id <= 16; ++id) {
+            if (!cfg.has[id]) continue;
+            const EmLight& L = cfg.light[id];
+            const float target = (siren && EmPattern(L, now - st.start)) ? 1.0f : 0.0f;
+            const float f = L.inertia * kEmlFadeSpeed / 100.0f;
+            float& lv = st.level[id];
+            if (f <= 0.0f || f >= 1.0f) lv = target;
+            else lv += (target - lv) * (1.0f - powf(1.0f - f, (float)dt * 0.03f));
+            if (fabsf(target - lv) < 0.003f) lv = target;
+            if (lv > 0.01f) lit = true;
+        }
+
+        // shadows
+        if (!lit || paused || !v->m_pRwClump || !v->m_matrix) continue;
+        CMatrix* m = v->m_matrix;
+        {
+            const float dx = m->pos.x - cam.x, dy = m->pos.y - cam.y, dz = m->pos.z - cam.z;
+            if (dx * dx + dy * dy + dz * dz > kFarClip * kFarClip) continue;
+        }
+        if (!ShadowWorthStoring(cam, m->pos)) continue;
+        RwFrame* root = (RwFrame*)((RwObject*)v->m_pRwClump)->parent;
+        if (!root) continue;
+        LoadShadowTextures();
+        const EmFrames& fr = EmFramesOf(v, root);
+        CDamageManager* dmg = DamageOf(v);
+        for (int id = 1; id <= 16; ++id) {
+            const EmLight& L = cfg.light[id];
+            const float lv = st.level[id];
+            if (!cfg.has[id] || L.shadow <= 0.0f || lv <= 0.01f || !fr.fr[id]) continue;
+            RwFrame* F = fr.fr[id];
+            if (!PartAlive(F, root, dmg)) continue;
+            CVector pos;
+            if (!VehicleSpacePos(F, root, &pos)) continue;
+            const float sz = L.shadow * kEmlShadowUnit;
+            const uint8_t sr = (uint8_t)((L.r >> 2) * lv), sg = (uint8_t)((L.g >> 2) * lv), sb = (uint8_t)((L.b >> 2) * lv);
+            if (L.type == 2) {
+                CarShadow(m, gTexPoint, pos.x, pos.y, pos.z, 0.0f, sz, sz * 1.1f, 0.0f, 1, sr, sg, sb, 2.0f);
+            }
+            else {
+                float fR = 0.0f, fF = (L.type == 1) ? -1.0f : 1.0f;
+                VehicleSpaceFacing(F, root, &fR, &fF);
+                const float cx = pos.x + fR * sz, cy = pos.y + fF * sz;
+                CarShadow(m, gTexTail, cx, cy, pos.z, -fR * sz, -fF * sz, -fF * sz * 1.1f, fR * sz * 1.1f, 1, sr, sg, sb, 2.0f);
+            }
+        }
+    }
+
+    for (auto it = gEm.begin(); it != gEm.end();)
+        it = (it->second.seen != gFrameNo) ? gEm.erase(it) : std::next(it);
+    for (auto it = gEmFrames.begin(); it != gEmFrames.end();)
+        it = (it->second.seen != gFrameNo) ? gEmFrames.erase(it) : std::next(it);
+}
+
+// Render pass: the lamp surfaces and the coronas.
+static void EmRender(CVehicle* v) {
+    if (gEmConfigs.empty() || !v || !v->m_pRwClump || !v->m_matrix) return;
+    auto ci = gEmConfigs.find(v->m_nModelIndex);
+    if (ci == gEmConfigs.end()) return;
+    const EmConfig& cfg = ci->second;
+    auto si = gEm.find(v);
+    const EmState* st = (si != gEm.end() && si->second.ref == CPools::GetVehicleRef(v)) ? &si->second : nullptr;
+
+    auto mi = gEmModels.find(v->m_nModelIndex);
+    if (mi != gEmModels.end()) {
+        for (EmMat& mt : mi->second.mats) {
+            if (mt.failed) continue;
+            if (!EmApply(mt, st ? st->level[mt.id] : 0.0f)) mt.failed = true;
+        }
+    }
+    if (!st) return;
+
+    bool lit = false;
+    for (int id = 1; id <= 16; ++id) if (cfg.has[id] && st->level[id] > 0.01f) { lit = true; break; }
+    if (!lit) return;
+
+    CMatrix* m = v->m_matrix;
+    const CVector cam = TheCamera.GetPosition();
+    {
+        const float dx = m->pos.x - cam.x, dy = m->pos.y - cam.y, dz = m->pos.z - cam.z;
+        if (dx * dx + dy * dy + dz * dz > kFarClip * kFarClip) return;
+    }
+    RwFrame* root = (RwFrame*)((RwObject*)v->m_pRwClump)->parent;
+    if (!root) return;
+    const EmFrames& fr = EmFramesOf(v, root);
+    CDamageManager* dmg = DamageOf(v);
+
+    for (int id = 1; id <= 16; ++id) {
+        const EmLight& L = cfg.light[id];
+        const float lv = st->level[id];
+        if (!cfg.has[id] || lv <= 0.01f || !fr.fr[id] || L.corona <= 0.0f) continue;
+        RwFrame* F = fr.fr[id];
+        if (!PartAlive(F, root, dmg)) continue;
+        CVector pos;
+        if (!VehicleSpacePos(F, root, &pos)) continue;
+
+        float alpha = L.a * lv;
+        if (L.type != 2) {
+            float fR = 0.0f, fF = (L.type == 1) ? -1.0f : 1.0f;
+            VehicleSpaceFacing(F, root, &fR, &fF);
+            CVector w(m->pos.x + m->right.x * pos.x + m->up.x * pos.y + m->at.x * pos.z,
+                m->pos.y + m->right.y * pos.x + m->up.y * pos.y + m->at.y * pos.z,
+                m->pos.z + m->right.z * pos.x + m->up.z * pos.y + m->at.z * pos.z);
+            const float dx = cam.x - w.x, dy = cam.y - w.y, dz = cam.z - w.z;
+            const float len = sqrtf(dx * dx + dy * dy + dz * dz);
+            if (len < 0.0001f) continue;
+            const float fx = m->right.x * fR + m->up.x * fF;
+            const float fy = m->right.y * fR + m->up.y * fF;
+            const float fz = m->right.z * fR + m->up.z * fF;
+            float k = 2.0f * (dx * fx + dy * fy + dz * fz) / len;
+            if (k <= 0.0f) continue;
+            if (k > 1.0f) k = 1.0f;
+            alpha *= k;
+        }
+        if (alpha < 1.0f) continue;
+        RegCorona((uint32_t)(uintptr_t)F ^ 0x3C3C3C3Cu, v, L.r, L.g, L.b, (uint8_t)(alpha + 0.5f), pos, L.corona);
+    }
+}
+
+// The game draws its own siren lights while it prepares a vehicle for rendering, from the vehicle's siren flag. For a model that has
+// an .eml the flag is hidden from the end of the game update (after EmProcess has read it) until the start of the next one, so the
+// game's lights are not drawn; the game update itself (siren sound, traffic making way, the horn toggle) sees the real flag.
+static void EmHideSiren() {
+    if (gEmConfigs.empty()) return;
+    auto* pool = CPools::ms_pVehiclePool;
+    if (!pool) return;
+    for (int i = 0; i < pool->m_nSize; ++i) {
+        CVehicle* v = pool->GetAt(i);
+        if (!v || !v->bSirenOrAlarm || gEmConfigs.find(v->m_nModelIndex) == gEmConfigs.end()) continue;
+        auto si = gEm.find(v);
+        if (si == gEm.end() || si->second.ref != CPools::GetVehicleRef(v)) continue;
+        si->second.hidden = true;
+        v->bSirenOrAlarm = false;
+    }
+}
+
+static void EmRestoreSiren() {
+    if (gEm.empty()) return;
+    auto* pool = CPools::ms_pVehiclePool;
+    if (!pool) return;
+    for (int i = 0; i < pool->m_nSize; ++i) {
+        CVehicle* v = pool->GetAt(i);
+        if (!v) continue;
+        auto si = gEm.find(v);
+        if (si == gEm.end() || !si->second.hidden) continue;
+        si->second.hidden = false;
+        if (si->second.ref == CPools::GetVehicleRef(v)) v->bSirenOrAlarm = true;
+    }
+}
 // ------------------------------------------------------------------ plugin
 
 class LightsLite {
@@ -1345,6 +1800,8 @@ public:
             if (gDisableBeam) DisableNativeHeadLightBeam();
             gCache.clear(); gStates.clear(); gLightCache.clear();
             gTrailerSaved.clear();   // trailer
+            LoadEmlFiles();          // emergency
+            gEm.clear(); gEmFrames.clear(); gEmModels.clear();   // emergency
             };
         // loading a save / restarting: every vehicle and model clump is rebuilt, so cached pointers and states are void
         Events::reInitGameEvent += [] {
@@ -1352,8 +1809,10 @@ public:
             gLightCache.clear(); gClumpOwner.clear();
             gRedirectDepth = 0;
             gTrailerSaved.clear();   // trailer
+            gEm.clear(); gEmFrames.clear(); gEmModels.clear();   // emergency
             };
         Events::gameProcessEvent.before += RestoreTrailers;   // trailer: the real state is back for the game update (audio, physics)
+        Events::gameProcessEvent.before += EmRestoreSiren;    // emergency (new): the real siren flag is back for the game update
         Events::gameProcessEvent += [] {
             LoadShadowTextures();   // does nothing after the first call: the PNGs are decoded on the first game frame, not at the first shadow
             ProcessInput();
@@ -1397,7 +1856,9 @@ public:
             for (auto it = gStates.begin(); it != gStates.end(); )
                 it = (CTimer::m_snTimeInMilliseconds - it->second.lastSeen > 5000) ? gStates.erase(it) : std::next(it);
             };
+        Events::gameProcessEvent += EmProcess;   // emergency: must stay after the lambda above (it advances gFrameNo)
         Events::gameProcessEvent.after += ApplyTrailers;   // trailer: the tractor's state is put on the trailer for rendering
-        Events::vehicleRenderEvent += [](CVehicle* v) { ProcessVehicle(v, false); HideOriginHeadlights(v); };   // trailer: HideOriginHeadlights
+        Events::gameProcessEvent.after += EmHideSiren;     // emergency (new): the game's own siren lights are not drawn for .eml models
+        Events::vehicleRenderEvent += [](CVehicle* v) { ProcessVehicle(v, false); HideOriginHeadlights(v); EmRender(v); };   // trailer: HideOriginHeadlights; emergency: EmRender
     }
 } gLightsLite;
