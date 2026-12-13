@@ -20,6 +20,9 @@
 #include <cstring>
 #include <cmath>
 #include <algorithm>
+#include <cstdio>
+#include <cstdlib>
+#include <string>
 #include <utility>
 #include <unordered_map>
 #include <vector>
@@ -324,7 +327,12 @@ static bool ParseLight(const char* nm, LightDef& L) {
             if (nd >= 9) L.ssize = (uint8_t)d[8];
         }
     }
-    if (C <= 0) return false;
+    // C = 0: no corona, but a light that has a shadow size still draws its shadow
+    if (C <= 0 && L.ssize == 0) return false;
+    if (C <= 0) {
+        L.radius = 0.0f;
+        return true;
+    }
     L.radius = (float)C / 15.0f - 0.05f;
     if (L.radius < 0.01f) L.radius = 0.01f;
     return true;
@@ -1247,7 +1255,7 @@ static void ProcessVehicle(CVehicle* v, bool shadowPass) {
         }
 
         uint32_t id = (uint32_t)(uintptr_t)L.frame ^ 0x5A5A5A5Au;
-        if (coronas) RegCorona(id, v, L.r, L.g, L.b, (uint8_t)(alpha + 0.5f), pos, radius);
+        if (coronas && radius > 0.0f) RegCorona(id, v, L.r, L.g, L.b, (uint8_t)(alpha + 0.5f), pos, radius);
     }
 }
 // ------------------------------------------------------------------ trailers
@@ -1336,10 +1344,10 @@ static void HideOriginHeadlights(CVehicle* v) {
 // ------------------------------------------------------------------ emergency lights (.eml)
 // ImVehFt\eml\*.eml (any file name): "<model id> <light count>", then per light
 //   id parent R G B A type corona shadow inertia switches startState time1 ... timeN
-// R G B A are hex bytes. type: 0 directional (forward along the dummy), 1 inverse directional (backward), 2 non-directional.
+// R G B A are hex bytes. type: 0 directional (forward along the dummy), 1 inverse directional (backward), 2 and above non-directional.
 // The dummy is light_em<id>, the lamp material has the colour (256 - id, 0, 0). The last time is the loop length: the state flips at
 // every earlier time, then the pattern starts again from the start state. The lights run while the vehicle's siren flag is on.
-static const float kEmlFadeSpeed = 1.0f;        // multiplies the .eml flash inertia (inertia / 100 = share of the way to the target per 1/30 s)
+static const float kEmlFadeSpeed = 3.0f;        // multiplies the .eml flash inertia (inertia / 100 = the share of half an on phase that is spent fading in, and again fading out)
 static const float kEmlShadowUnit = 0.1f;       // .eml shadow size * this = size in metres (same unit as the _prm S digit)
 static const float kEmlOffBrightness = 1.0f;    // lamp surface when off: the light's colour multiplied by this (lit = the full colour)
 static const float kEmlOffAmbient = 0.75f;      // lamp surface when off: material ambient
@@ -1458,24 +1466,45 @@ static void LoadEmlFiles() {
     FindClose(h);
 }
 
-// The state of one light at time t (ms since the siren came on).
-static bool EmPattern(const EmLight& L, uint32_t t) {
-    const uint32_t period = L.times.back();
-    if (period == 0) return L.startOn;
+// The brightness (0..1) of one light at time t (ms since the siren came on). An off phase is 0. An on phase fades in over its first
+// and out over its last (phase length / 2 * inertia / 100), so even a short strobe reaches full brightness and is out when its phase ends.
+// An on phase that runs over the end of the loop into the start of the next loop counts as one phase.
+static float EmLevel(const EmLight& L, uint32_t t) {
+    const size_t n = L.times.size();
+    const uint32_t period = L.times[n - 1];
+    if (period == 0) return L.startOn ? 1.0f : 0.0f;
     t %= period;
-    bool on = L.startOn;
-    for (size_t k = 0; k + 1 < L.times.size(); ++k) {
-        if (t >= L.times[k]) on = !on; else break;
+
+    // phase j lasts from start(j) to times[j]; the state flips at every time except the last
+    size_t j = 0;
+    while (j + 1 < n && t >= L.times[j]) ++j;
+    if (L.startOn == ((j & 1) != 0)) return 0.0f;
+
+    auto start = [&](size_t k) { return k ? L.times[k - 1] : 0u; };
+    size_t f = 0, l = n - 1;                                   // the first and the last phase that has a length
+    while (f < n - 1 && L.times[f] == start(f)) ++f;
+    while (l > f && L.times[l] == start(l)) --l;
+    if (f == l) return 1.0f;                                   // on for the whole loop
+
+    float s = (float)start(j), e = (float)L.times[j];
+    if (((f ^ l) & 1) == 0) {                                  // the last and the first phase are both on: one phase
+        if (j == l) e += (float)(L.times[f] - start(f));
+        else if (j == f) s -= (float)(L.times[l] - start(l));
     }
-    return on;
+
+    const float len = e - s, el = (float)t - s;
+    const float k = (std::min<float>)((std::max<float>)(L.inertia * kEmlFadeSpeed / 100.0f, 0.0f), 1.0f);
+    const float ramp = len * 0.5f * k;
+    if (ramp <= 0.0f) return 1.0f;
+    return (std::min<float>)(1.0f, (std::min<float>)(el / ramp, (len - el) / ramp));
 }
 
-// Per vehicle: when the siren came on and every light's current brightness (0..1, after the fade).
+// Per vehicle: when the siren came on and every light's current brightness (0..1).
 struct EmState {
     int      ref = -1;
     bool     sirenOn = false;
     bool     hidden = false;   // the siren flag is hidden from the game's pre-render (EmHideSiren)
-    uint32_t start = 0, last = 0, seen = 0;
+    uint32_t start = 0, seen = 0;
     float    level[17] = {};
 };
 static std::unordered_map<CVehicle*, EmState> gEm;
@@ -1636,19 +1665,12 @@ static void EmProcess() {
         const bool siren = v->bSirenOrAlarm;
         if (siren && !st.sirenOn) st.start = now;
         st.sirenOn = siren;
-        const uint32_t dt = (st.last && now >= st.last) ? (std::min<uint32_t>)(now - st.last, 250u) : 0u;
-        st.last = now;
 
         bool lit = false;
         for (int id = 1; id <= 16; ++id) {
             if (!cfg.has[id]) continue;
-            const EmLight& L = cfg.light[id];
-            const float target = (siren && EmPattern(L, now - st.start)) ? 1.0f : 0.0f;
-            const float f = L.inertia * kEmlFadeSpeed / 100.0f;
             float& lv = st.level[id];
-            if (f <= 0.0f || f >= 1.0f) lv = target;
-            else lv += (target - lv) * (1.0f - powf(1.0f - f, (float)dt * 0.03f));
-            if (fabsf(target - lv) < 0.003f) lv = target;
+            lv = siren ? EmLevel(cfg.light[id], now - st.start) : 0.0f;
             if (lv > 0.01f) lit = true;
         }
 
@@ -1675,7 +1697,7 @@ static void EmProcess() {
             if (!VehicleSpacePos(F, root, &pos)) continue;
             const float sz = L.shadow * kEmlShadowUnit;
             const uint8_t sr = (uint8_t)((L.r >> 2) * lv), sg = (uint8_t)((L.g >> 2) * lv), sb = (uint8_t)((L.b >> 2) * lv);
-            if (L.type == 2) {
+            if (L.type >= 2) {
                 CarShadow(m, gTexPoint, pos.x, pos.y, pos.z, 0.0f, sz, sz * 1.1f, 0.0f, 1, sr, sg, sb, 2.0f);
             }
             else {
@@ -1736,7 +1758,7 @@ static void EmRender(CVehicle* v) {
         if (!VehicleSpacePos(F, root, &pos)) continue;
 
         float alpha = L.a * lv;
-        if (L.type != 2) {
+        if (L.type < 2) {
             float fR = 0.0f, fF = (L.type == 1) ? -1.0f : 1.0f;
             VehicleSpaceFacing(F, root, &fR, &fF);
             CVector w(m->pos.x + m->right.x * pos.x + m->up.x * pos.y + m->at.x * pos.z,
