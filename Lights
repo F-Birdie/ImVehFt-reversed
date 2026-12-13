@@ -1341,11 +1341,11 @@ static void HideOriginHeadlights(CVehicle* v) {
 // every earlier time, then the pattern starts again from the start state. The lights run while the vehicle's siren flag is on.
 static const float kEmlFadeSpeed = 1.0f;        // multiplies the .eml flash inertia (inertia / 100 = share of the way to the target per 1/30 s)
 static const float kEmlShadowUnit = 0.1f;       // .eml shadow size * this = size in metres (same unit as the _prm S digit)
-static const float kEmlOffBrightness = 0.15f;   // lamp surface when off: the light's colour multiplied by this (lit = the full colour)
-static const float kEmlOffAmbient = 5.0f;       // lamp surface when off: material ambient
-static const float kEmlOffDiffuse = 10.0f;       // lamp surface when off: material diffuse
-static const float kEmlLitAmbient = 15.0f;      // lamp surface fully lit: material ambient
-static const float kEmlLitDiffuse = 30.0f;      // lamp surface fully lit: material diffuse
+static const float kEmlOffBrightness = 1.0f;    // lamp surface when off: the light's colour multiplied by this (lit = the full colour)
+static const float kEmlOffAmbient = 0.75f;      // lamp surface when off: material ambient
+static const float kEmlOffDiffuse = 0.55f;      // lamp surface when off: material diffuse
+static const float kEmlLitAmbient = 8.0f;      // lamp surface fully lit: material ambient
+static const float kEmlLitDiffuse = 5.0f;      // lamp surface fully lit: material diffuse
 static const bool  kEmlUseAllTimes = false;     // true: every number after the start state on a light's line is a switch time, not only the declared count
 
 struct EmLight {
