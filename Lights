@@ -1691,7 +1691,7 @@ static void EmProcess() {
         if (fi != gEmFrames.end()) fi->second.seen = gFrameNo;
         if (v->m_pRwClump) EnsureEmCollected(v->m_nModelIndex, cfg);
 
-        const bool siren = v->bSirenOrAlarm;
+        const bool siren = v->bSirenOrAlarm && v->m_fHealth > 0.0f;
         if (siren && !st.sirenOn) st.start = now;
         st.sirenOn = siren;
 
