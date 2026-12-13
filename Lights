@@ -746,17 +746,31 @@ static void ValidateCache() {
     }
 }
 
+static std::unordered_map<RpMaterial*, LampMat> gKnownMats;   // every lamp material collected so far
+
 static RpMaterial* CollectMaterial(RpMaterial* m, void* data) {
     if (!m) return m;
     RwTexture* tex = RpMaterialGetTexture(m);
     if (!tex) return m;
     const RwRGBA* c = RpMaterialGetColor(m);
     if (!c) return m;
+    auto* out = static_cast<std::vector<LampMat>*>(data);
+
+    // collected before (its marker colour was already replaced by white): take the saved entry back
+    auto k = gKnownMats.find(m);
+    if (k != gKnownMats.end() && c->red == 255 && c->green == 255 && c->blue == 255 &&
+        (tex == k->second.original || _strnicmp(tex->name, "vehiclelights", 13) == 0)) {
+        LampMat e = k->second; e.failed = false;
+        out->push_back(e);
+        return m;
+    }
+
     for (const MatDef& d : kMats) {
         if (c->red != d.r || c->green != d.g || c->blue != d.b) continue;
         if (d.kind == K_HLAMP || d.kind == K_TLAMP) continue;
-        static_cast<std::vector<LampMat>*>(data)->push_back(
-            { m, tex, &d, m->surfaceProps.ambient, m->surfaceProps.diffuse, false });
+        LampMat e = { m, tex, &d, m->surfaceProps.ambient, m->surfaceProps.diffuse, false };
+        out->push_back(e);
+        gKnownMats[m] = e;
         RwRGBA* mc = (RwRGBA*)c;
         mc->red = 255; mc->green = 255; mc->blue = 255;
         return m;
@@ -1573,14 +1587,29 @@ struct EmModel {
 static std::unordered_map<int, EmModel> gEmModels;
 static const EmConfig* gEmCollectCfg = nullptr;
 
+static std::unordered_map<RpMaterial*, EmMat> gEmKnown;   // every .eml lamp material collected so far
+
 static RpMaterial* EmCollectMaterial(RpMaterial* m, void* data) {
     if (!m) return m;
     const RwRGBA* c = RpMaterialGetColor(m);
-    if (!c || c->green != 0 || c->blue != 0 || c->red < 240) return m;
+    if (!c) return m;
+    auto* out = static_cast<std::vector<EmMat>*>(data);
+
+    // collected before: its colour is still the light's own colour, so take the saved entry back
+    auto k = gEmKnown.find(m);
+    if (k != gEmKnown.end() && c->red == k->second.r && c->green == k->second.g && c->blue == k->second.b) {
+        EmMat e = k->second; e.failed = false;
+        out->push_back(e);
+        return m;
+    }
+
+    if (c->green != 0 || c->blue != 0 || c->red < 240) return m;
     const int id = 256 - c->red;
     if (id < 1 || id > 16 || !gEmCollectCfg->has[id]) return m;
     const EmLight& L = gEmCollectCfg->light[id];
-    static_cast<std::vector<EmMat>*>(data)->push_back({ m, id, m->surfaceProps.ambient, m->surfaceProps.diffuse, L.r, L.g, L.b, false });
+    EmMat e = { m, id, m->surfaceProps.ambient, m->surfaceProps.diffuse, L.r, L.g, L.b, false };
+    out->push_back(e);
+    gEmKnown[m] = e;
     RwRGBA* mc = (RwRGBA*)c;
     mc->red = (uint8_t)(L.r * kEmlOffBrightness); mc->green = (uint8_t)(L.g * kEmlOffBrightness); mc->blue = (uint8_t)(L.b * kEmlOffBrightness);
     return m;
