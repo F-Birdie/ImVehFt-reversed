@@ -170,6 +170,11 @@ static void RestoreGlobals() {
         CVehicleModelInfo::ms_pLightsOnTexture = gSavedLightsOn;
     }
 }
+// True when the model's own TXD holds both "vehiclelights" and "vehiclelights_on" (the same test RedirectGlobals uses).
+static bool HasOwnLightsPair(int model) {
+    RwTexDictionary* dict = TxdDictOf(model);
+    return dict && FindInDict(dict, "vehiclelights") && FindInDict(dict, "vehiclelights_on");
+}
 
 typedef void(__cdecl* SetEditableFn)(RpClump*);
 static SetEditableFn OrigSetEditable = (SetEditableFn)0x4C8430;
@@ -747,6 +752,8 @@ static void ValidateCache() {
 
 static std::unordered_map<RpMaterial*, LampMat> gKnownMats;   // every lamp material collected so far
 
+static bool gCollectOwnPair = false;   // set by EnsureCollected: the model being collected has its own vehiclelights pair
+
 static RpMaterial* CollectMaterial(RpMaterial* m, void* data) {
     if (!m) return m;
     RwTexture* tex = RpMaterialGetTexture(m);
@@ -766,6 +773,13 @@ static RpMaterial* CollectMaterial(RpMaterial* m, void* data) {
 
     for (const MatDef& d : kMats) {
         if (c->red != d.r || c->green != d.g || c->blue != d.b) continue;
+        // a lamp on the game's vehiclelights128 in a car that has its own vehiclelights pair does not switch (like IVF):
+        // it stays on its texture, only the marker colour is made white so it carries no tint
+        if (gCollectOwnPair && _stricmp(tex->name, "vehiclelights128") == 0) {
+            RwRGBA* mc = (RwRGBA*)c;
+            mc->red = 255; mc->green = 255; mc->blue = 255;
+            return m;
+        }
         if (d.kind == K_HLAMP || d.kind == K_TLAMP) continue;
         LampMat e = { m, tex, &d, m->surfaceProps.ambient, m->surfaceProps.diffuse, false };
         out->push_back(e);
@@ -837,7 +851,9 @@ static void EnsureCollected(int model) {
     c.templ = templ;
     c.mats.clear();
     TemplateIdentity(templ, &c.atomic, &c.geom);
+    gCollectOwnPair = HasOwnLightsPair(model);
     TryCollect(templ, &c.mats);
+    gCollectOwnPair = false;
     c.collected = true;
 }
 
