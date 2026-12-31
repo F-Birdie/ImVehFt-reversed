@@ -1855,6 +1855,142 @@ static void EmRestoreSiren() {
         if (si->second.ref == CPools::GetVehicleRef(v)) v->bSirenOrAlarm = true;
     }
 }
+// ------------------------------------------------------------------ rotating beacons (rot1 .. rot16)
+// A frame named rot<1..16> turns around its own Z axis while the vehicle's siren is on, at a constant speed. When the siren goes off
+// (or the vehicle is wrecked) it slows down and stops where it is. A light_em dummy that is a child of the frame turns with it.
+static const float kRotSpeed = 540.0f;      // degrees per second at full speed
+static const float kRotSpinDown = 1.0f;     // seconds from full speed to a stop after the siren goes off
+
+struct RotFrames {
+    RpClump* clump = nullptr;
+    RwFrame* root = nullptr;
+    int      ref = -1;
+    bool     valid = false;
+    uint32_t seen = 0;
+    RwFrame* fr[17] = {};
+    RwMatrix orig[17];          // each frame's own matrix as it was found: the rotation is always applied on top of it
+};
+struct RotState {
+    int      ref = -1;
+    float    speed = 0.0f;      // 0..1 share of the full speed
+    float    angle = 0.0f;      // radians
+    uint32_t seen = 0;
+};
+static std::unordered_map<CVehicle*, RotFrames> gRotFrames;
+static std::unordered_map<CVehicle*, RotState> gRot;
+static RotFrames* gRotWalkOut = nullptr;
+
+static bool RotNameIs(RwFrame* f, int id) {
+    char nm[48], want[16];
+    if (!NameLower(f, nm, sizeof nm)) return false;
+    sprintf_s(want, "rot%d", id);
+    return strcmp(nm, want) == 0;
+}
+
+static void RotWalk(RwFrame* f, int depth) {
+    for (int guard = 0; f && guard < 2048; f = (RwFrame*)f->next, ++guard) {
+        char nm[48];
+        if (NameLower(f, nm, sizeof nm) && strncmp(nm, "rot", 3) == 0) {
+            const char* d = nm + 3;
+            int id = 0; bool ok = *d != 0;
+            for (; *d; ++d) {
+                if (*d < '0' || *d > '9' || id > 99) { ok = false; break; }
+                id = id * 10 + (*d - '0');
+            }
+            if (ok && id >= 1 && id <= 16 && !gRotWalkOut->fr[id]) gRotWalkOut->fr[id] = f;
+        }
+        if (f->child && depth < 12) RotWalk((RwFrame*)f->child, depth + 1);
+    }
+}
+
+static bool RotCapture(RwFrame* f, RwMatrix* out) {
+    __try { *out = *RwFrameGetMatrix(f); return true; }
+    __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+
+static const RotFrames& RotFramesOf(CVehicle* v, RwFrame* root) {
+    RotFrames& c = gRotFrames[v];
+    c.seen = gFrameNo;
+    const int ref = CPools::GetVehicleRef(v);
+    bool ok = c.valid && c.ref == ref && c.clump == v->m_pRwClump && c.root == root;
+    for (int id = 1; ok && id <= 16; ++id)
+        if (c.fr[id]) ok = FrameUnder(c.fr[id], root) && RotNameIs(c.fr[id], id);
+    if (!ok) {
+        for (RwFrame*& q : c.fr) q = nullptr;
+        gRotWalkOut = &c;
+        __try { RotWalk((RwFrame*)root->child, 0); }
+        __except (EXCEPTION_EXECUTE_HANDLER) {}
+        for (int id = 1; id <= 16; ++id)
+            if (c.fr[id] && !RotCapture(c.fr[id], &c.orig[id])) c.fr[id] = nullptr;
+        c.ref = ref; c.clump = v->m_pRwClump; c.root = root; c.valid = true;
+    }
+    return c;
+}
+
+// The original matrix turned by ang around its own Z axis (the position stays).
+static bool RotApply(RwFrame* f, const RwMatrix& o, float ang) {
+    __try {
+        RwMatrix* m = RwFrameGetMatrix(f);
+        const float c = cosf(ang), s = sinf(ang);
+        m->right.x = o.right.x * c + o.up.x * s;
+        m->right.y = o.right.y * c + o.up.y * s;
+        m->right.z = o.right.z * c + o.up.z * s;
+        m->up.x = o.up.x * c - o.right.x * s;
+        m->up.y = o.up.y * c - o.right.y * s;
+        m->up.z = o.up.z * c - o.right.z * s;
+        m->at = o.at;
+        m->pos = o.pos;
+        RwMatrixUpdate(m);
+        RwFrameUpdateObjects(f);
+        return true;
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+
+// Game process pass: the speed and the angle.
+static void RotProcess() {
+    auto* pool = CPools::ms_pVehiclePool;
+    if (!pool) return;
+    const float dt = CTimer::ms_fTimeStep / 50.0f;     // seconds (the game's time step is in 1/50 s units)
+    for (int i = 0; i < pool->m_nSize; ++i) {
+        CVehicle* v = pool->GetAt(i);
+        if (!v || !v->m_pRwClump) continue;
+        RwFrame* root = (RwFrame*)((RwObject*)v->m_pRwClump)->parent;
+        if (!root) continue;
+        const RotFrames& rf = RotFramesOf(v, root);
+        bool any = false;
+        for (int id = 1; id <= 16; ++id) if (rf.fr[id]) { any = true; break; }
+        if (!any) continue;
+
+        RotState& st = gRot[v];
+        const int ref = CPools::GetVehicleRef(v);
+        if (st.ref != ref) { st = RotState(); st.ref = ref; }
+        st.seen = gFrameNo;
+
+        const bool siren = v->bSirenOrAlarm && v->m_fHealth > 0.0f;
+        if (siren) st.speed = 1.0f;
+        else st.speed = (kRotSpinDown > 0.0f) ? (std::max)(0.0f, st.speed - dt / kRotSpinDown) : 0.0f;
+        st.angle += kRotSpeed * 0.017453292f * st.speed * dt;
+        st.angle = fmodf(st.angle, 6.2831853f);
+    }
+    for (auto it = gRot.begin(); it != gRot.end();)
+        it = (it->second.seen != gFrameNo) ? gRot.erase(it) : std::next(it);
+    for (auto it = gRotFrames.begin(); it != gRotFrames.end();)
+        it = (it->second.seen != gFrameNo) ? gRotFrames.erase(it) : std::next(it);
+}
+
+// Render pass: the frames are set to the current angle just before the vehicle is drawn.
+static void RotRender(CVehicle* v) {
+    if (gRot.empty() || !v || !v->m_pRwClump) return;
+    auto si = gRot.find(v);
+    auto fi = gRotFrames.find(v);
+    if (si == gRot.end() || fi == gRotFrames.end() || !fi->second.valid) return;
+    const int ref = CPools::GetVehicleRef(v);
+    if (si->second.ref != ref || fi->second.ref != ref) return;
+    const RotFrames& rf = fi->second;
+    for (int id = 1; id <= 16; ++id)
+        if (rf.fr[id]) RotApply(rf.fr[id], rf.orig[id], si->second.angle);
+}
 // ------------------------------------------------------------------ plugin
 
 class LightsLite {
@@ -1869,6 +2005,7 @@ public:
             gTrailerSaved.clear();   // trailer
             LoadEmlFiles();          // emergency
             gEm.clear(); gEmFrames.clear(); gEmModels.clear();   // emergency
+            gRot.clear(); gRotFrames.clear();                    // beacons
             };
         // loading a save / restarting: every vehicle and model clump is rebuilt, so cached pointers and states are void
         Events::reInitGameEvent += [] {
@@ -1877,6 +2014,7 @@ public:
             gRedirectDepth = 0;
             gTrailerSaved.clear();   // trailer
             gEm.clear(); gEmFrames.clear(); gEmModels.clear();   // emergency
+            gRot.clear(); gRotFrames.clear();                    // beacons
             };
         Events::gameProcessEvent.before += RestoreTrailers;   // trailer: the real state is back for the game update (audio, physics)
         Events::gameProcessEvent.before += EmRestoreSiren;    // emergency (new): the real siren flag is back for the game update
@@ -1924,8 +2062,9 @@ public:
                 it = (CTimer::m_snTimeInMilliseconds - it->second.lastSeen > 5000) ? gStates.erase(it) : std::next(it);
             };
         Events::gameProcessEvent += EmProcess;   // emergency: must stay after the lambda above (it advances gFrameNo)
+        Events::gameProcessEvent += RotProcess;  // beacons: also after the lambda above (it advances gFrameNo)
         Events::gameProcessEvent.after += ApplyTrailers;   // trailer: the tractor's state is put on the trailer for rendering
         Events::gameProcessEvent.after += EmHideSiren;     // emergency (new): the game's own siren lights are not drawn for .eml models
-        Events::vehicleRenderEvent += [](CVehicle* v) { ProcessVehicle(v, false); HideOriginHeadlights(v); EmRender(v); };   // trailer: HideOriginHeadlights; emergency: EmRender
+        Events::vehicleRenderEvent += [](CVehicle* v) { ProcessVehicle(v, false); HideOriginHeadlights(v); EmRender(v); RotRender(v); };   // trailer: HideOriginHeadlights; emergency: EmRender; beacons: RotRender
     }
 } gLightsLite;
