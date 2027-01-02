@@ -1991,6 +1991,139 @@ static void RotRender(CVehicle* v) {
     for (int id = 1; id <= 16; ++id)
         if (rf.fr[id]) RotApply(rf.fr[id], rf.orig[id], si->second.angle);
 }
+// ------------------------------------------------------------------ brake hubs (hub_rf, hub_lf, hub_rm, hub_lm, hub_rb, hub_lb)
+// A hub follows the wheel of the same name (wheel_rf_dummy ...): it keeps its own orientation, turned about the vertical axis by how far the
+// wheel's axle (its right axis) has turned since the wheel's rest pose (the steering; the spin does not move the axle, so the hub never
+// spins), and takes the wheel's position (suspension). The rest poses are read from the model's template clump, which the game never
+// modifies. Set just before the vehicle is drawn.
+static const char* const kHubName[6] = { "hub_rf", "hub_lf", "hub_rm", "hub_lm", "hub_rb", "hub_lb" };
+static const char* const kHubWheelName[6] = { "wheel_rf_dummy", "wheel_lf_dummy", "wheel_rm_dummy", "wheel_lm_dummy", "wheel_rb_dummy", "wheel_lb_dummy" };
+
+struct HubFrames {
+    RpClump* clump = nullptr;
+    RwFrame* root = nullptr;
+    int      ref = -1;
+    bool     valid = false;
+    uint32_t seen = 0;
+    RwFrame* hub[6] = {};
+    RwFrame* wheel[6] = {};
+    RwMatrix hubRest[6];      // the rest poses from the template clump
+    RwMatrix wheelRest[6];
+};
+static std::unordered_map<CVehicle*, HubFrames> gHubs;
+static HubFrames* gHubWalkOut = nullptr;
+
+static bool HubNameIs(RwFrame* f, const char* name) {
+    char nm[48];
+    return NameLower(f, nm, sizeof nm) && strcmp(nm, name) == 0;
+}
+
+static void HubWalk(RwFrame* f, int depth) {
+    for (int guard = 0; f && guard < 2048; f = (RwFrame*)f->next, ++guard) {
+        char nm[48];
+        if (NameLower(f, nm, sizeof nm)) {
+            for (int k = 0; k < 6; ++k) {
+                if (!gHubWalkOut->hub[k] && strcmp(nm, kHubName[k]) == 0) gHubWalkOut->hub[k] = f;
+                else if (!gHubWalkOut->wheel[k] && strcmp(nm, kHubWheelName[k]) == 0) gHubWalkOut->wheel[k] = f;
+            }
+        }
+        if (f->child && depth < 12) HubWalk((RwFrame*)f->child, depth + 1);
+    }
+}
+
+static const HubFrames& HubFramesOf(CVehicle* v, RwFrame* root) {
+    HubFrames& c = gHubs[v];
+    c.seen = gFrameNo;
+    const int ref = CPools::GetVehicleRef(v);
+    bool ok = c.valid && c.ref == ref && c.clump == v->m_pRwClump && c.root == root;
+    for (int k = 0; ok && k < 6; ++k) {
+        if (c.hub[k]) ok = FrameUnder(c.hub[k], root) && HubNameIs(c.hub[k], kHubName[k]);
+        if (ok && c.wheel[k]) ok = FrameUnder(c.wheel[k], root) && HubNameIs(c.wheel[k], kHubWheelName[k]);
+    }
+    if (!ok) {
+        for (RwFrame*& q : c.hub) q = nullptr;
+        for (RwFrame*& q : c.wheel) q = nullptr;
+        gHubWalkOut = &c;
+        __try { HubWalk((RwFrame*)root->child, 0); }
+        __except (EXCEPTION_EXECUTE_HANDLER) {}
+
+        // the same frames in the model's template clump: their matrices are the rest poses
+        HubFrames t;
+        CBaseModelInfo* mi = CModelInfo::GetModelInfo(v->m_nModelIndex);
+        if (mi && mi->m_pRwObject) {
+            RwFrame* troot = (RwFrame*)((RwObject*)mi->m_pRwObject)->parent;
+            if (troot) {
+                gHubWalkOut = &t;
+                __try { HubWalk((RwFrame*)troot->child, 0); }
+                __except (EXCEPTION_EXECUTE_HANDLER) {}
+            }
+        }
+        for (int k = 0; k < 6; ++k) {
+            const bool have = c.hub[k] && c.wheel[k] && t.hub[k] && t.wheel[k] &&
+                RotCapture(t.hub[k], &c.hubRest[k]) && RotCapture(t.wheel[k], &c.wheelRest[k]);
+            if (!have) { c.hub[k] = nullptr; c.wheel[k] = nullptr; }
+        }
+        c.ref = ref; c.clump = v->m_pRwClump; c.root = root; c.valid = true;
+    }
+    return c;
+}
+
+// a vector turned about the vertical axis (cos / sin of the angle given)
+static void HubTurn(const RwV3d& a, float c, float s, RwV3d* out) {
+    out->x = a.x * c - a.y * s;
+    out->y = a.x * s + a.y * c;
+    out->z = a.z;
+}
+
+static bool HubApply(RwFrame* hub, RwFrame* wheel, const RwMatrix& hubRest, const RwMatrix& wheelRest) {
+    __try {
+        RwMatrix* hm = RwFrameGetMatrix(hub);
+        RwMatrix* wm = RwFrameGetMatrix(wheel);
+        if (!hm || !wm) return true;
+        const float kPi = 3.14159265f;
+        // the turn of the wheel's axle about the vertical axis since its rest pose; steering cannot reach 90 degrees, so anything beyond is
+        // folded back (it removes a half turn the game may have put on the wheels of one side)
+        float d = atan2f(wm->right.y, wm->right.x) - atan2f(wheelRest.right.y, wheelRest.right.x);
+        while (d > kPi) d -= 2.0f * kPi;
+        while (d <= -kPi) d += 2.0f * kPi;
+        if (d > 0.5f * kPi) d -= kPi;
+        else if (d < -0.5f * kPi) d += kPi;
+        const float c = cosf(d), s = sinf(d);
+        HubTurn(hubRest.right, c, s, &hm->right);
+        HubTurn(hubRest.up, c, s, &hm->up);
+        HubTurn(hubRest.at, c, s, &hm->at);
+        hm->pos = wm->pos;
+        RwMatrixUpdate(hm);
+        RwFrameUpdateObjects(hub);
+        return true;
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+
+// Render pass: the wheels have their matrices for this frame by now.
+static void HubRender(CVehicle* v) {
+    if (!v || !v->m_pRwClump) return;
+    switch (v->m_nVehicleSubClass) {
+    case VEHICLE_AUTOMOBILE:
+    case VEHICLE_MTRUCK:
+    case VEHICLE_QUAD:
+    case VEHICLE_TRAILER:
+        break;
+    default:
+        return;
+    }
+    RwFrame* root = (RwFrame*)((RwObject*)v->m_pRwClump)->parent;
+    if (!root) return;
+    const HubFrames& hf = HubFramesOf(v, root);
+    for (int k = 0; k < 6; ++k)
+        if (hf.hub[k] && hf.wheel[k]) HubApply(hf.hub[k], hf.wheel[k], hf.hubRest[k], hf.wheelRest[k]);
+}
+
+// Entries of vehicles that have not been drawn for a while are dropped.
+static void HubCleanup() {
+    for (auto it = gHubs.begin(); it != gHubs.end();)
+        it = (gFrameNo - it->second.seen > 600) ? gHubs.erase(it) : std::next(it);
+}
 // ------------------------------------------------------------------ plugin
 
 class LightsLite {
@@ -2006,6 +2139,7 @@ public:
             LoadEmlFiles();          // emergency
             gEm.clear(); gEmFrames.clear(); gEmModels.clear();   // emergency
             gRot.clear(); gRotFrames.clear();                    // beacons
+            gHubs.clear();                                       // hubs
             };
         // loading a save / restarting: every vehicle and model clump is rebuilt, so cached pointers and states are void
         Events::reInitGameEvent += [] {
@@ -2015,6 +2149,7 @@ public:
             gTrailerSaved.clear();   // trailer
             gEm.clear(); gEmFrames.clear(); gEmModels.clear();   // emergency
             gRot.clear(); gRotFrames.clear();                    // beacons
+            gHubs.clear();                                       // hubs
             };
         Events::gameProcessEvent.before += RestoreTrailers;   // trailer: the real state is back for the game update (audio, physics)
         Events::gameProcessEvent.before += EmRestoreSiren;    // emergency (new): the real siren flag is back for the game update
@@ -2063,8 +2198,9 @@ public:
             };
         Events::gameProcessEvent += EmProcess;   // emergency: must stay after the lambda above (it advances gFrameNo)
         Events::gameProcessEvent += RotProcess;  // beacons: also after the lambda above (it advances gFrameNo)
+        Events::gameProcessEvent += HubCleanup;  // hubs
         Events::gameProcessEvent.after += ApplyTrailers;   // trailer: the tractor's state is put on the trailer for rendering
         Events::gameProcessEvent.after += EmHideSiren;     // emergency (new): the game's own siren lights are not drawn for .eml models
-        Events::vehicleRenderEvent += [](CVehicle* v) { ProcessVehicle(v, false); HideOriginHeadlights(v); EmRender(v); RotRender(v); };   // trailer: HideOriginHeadlights; emergency: EmRender; beacons: RotRender
+        Events::vehicleRenderEvent += [](CVehicle* v) { ProcessVehicle(v, false); HideOriginHeadlights(v); EmRender(v); RotRender(v); HubRender(v); };   // trailer: HideOriginHeadlights; emergency: EmRender; beacons: RotRender; hubs: HubRender
     }
 } gLightsLite;
